@@ -26,6 +26,7 @@ from pydantic import PrivateAttr
 from nemogate.common.env import REPO_ROOT, is_live, repo_config_path
 from nemogate.common.providers import (
     ProviderSettings,
+    ProviderUnavailableError,
     UnknownProviderError,
     get_provider,
     register_provider,
@@ -265,7 +266,7 @@ def get_model(
         )
     try:
         factory = get_provider(config.provider)
-    except UnknownProviderError as exc:
+    except (UnknownProviderError, ProviderUnavailableError) as exc:
         raise ConfigError(f"config.yaml provider: {exc}") from None
     settings = ProviderSettings(
         config=config,

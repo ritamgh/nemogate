@@ -38,7 +38,7 @@ class BudgetConfig(BaseModel):
 
 class AppConfig(BaseModel):
     model_config = STRICT
-    provider: NonEmptyStr = "stub"  # which registered model provider get_model uses when live
+    provider: NonEmptyStr  # required: which registered model provider get_model uses when live
     providers: dict[NonEmptyStr, dict[str, Any]] = Field(default_factory=dict)  # name -> settings
     models: dict[Role, ModelConfig]
     safe_config: SafeConfig

@@ -6,6 +6,7 @@ group `nemogate.providers` (an adapter package declares one) or from `register_p
 tests use. The core names no vendor: it only looks the configured name up here.
 """
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import metadata
@@ -46,6 +47,10 @@ class UnknownProviderError(LookupError):
     """The configured provider name is neither registered nor an installed entry point."""
 
 
+class ProviderUnavailableError(RuntimeError):
+    """An installed provider's optional package is missing, so its entry point cannot load."""
+
+
 def register_provider(name: str, factory: ProviderFactory) -> None:
     """Register `factory` under `name`, replacing any earlier registration of that name."""
     if not name.strip():
@@ -62,14 +67,44 @@ def registered_names() -> list[str]:
     return sorted({*_REGISTRY, *_entry_points()})
 
 
+def _normalise(name: str) -> str:
+    return re.sub(r"[-_.]+", "_", name).lower()
+
+
+def _install_hint(entry_point: Any, error: ImportError) -> str:
+    """`install with: pip install '<dist>[<extra>]'` from the distribution's own metadata.
+
+    The extra is the one whose requirements include the package the failed import named. With no
+    metadata, or no matching extra, the generic words.
+    """
+    generic = "install the extra that provides this provider"
+    dist = getattr(entry_point, "dist", None)
+    missing = _normalise((error.name or "").split(".")[0])
+    if dist is None or not missing:
+        return generic
+    for requirement in dist.requires or []:
+        package, _, marker = requirement.partition(";")
+        extra = re.search(r"extra\s*==\s*['\"]([^'\"]+)['\"]", marker)
+        if extra and _normalise(re.split(r"[\s\[<>=!~(]", package.strip())[0]) == missing:
+            return f"install it with: pip install '{dist.metadata['Name']}[{extra.group(1)}]'"
+    return generic
+
+
 def get_provider(name: str) -> ProviderFactory:
     """The factory for `name`: a registered one, else the installed entry point of that name."""
     if name in _REGISTRY:
         return _REGISTRY[name]
     entry_point = _entry_points().get(name)
     if entry_point is not None:
-        _REGISTRY[name] = entry_point.load()
-        return _REGISTRY[name]
+        try:
+            factory = entry_point.load()
+        except ImportError as exc:
+            raise ProviderUnavailableError(
+                f"provider {name!r} needs an optional package that is not installed ({exc}); "
+                f"{_install_hint(entry_point, exc)}"
+            ) from exc
+        _REGISTRY[name] = factory
+        return factory
     raise UnknownProviderError(
         f"unknown model provider {name!r}; registered providers: {', '.join(registered_names())}"
     )

@@ -186,6 +186,25 @@ def test_blank_provider_name_is_rejected(blank):
         AppConfig.model_validate(_with_value(("provider",), blank))
 
 
+def test_config_without_provider_is_rejected_naming_the_field():
+    # Breaks if `provider` gets a default again (it used to be "stub"): a live run whose config
+    # forgot `provider` would then silently build the fake model instead of failing.
+    data = _committed_config_data()
+    del data["provider"]
+    with pytest.raises(ValidationError, match="provider"):
+        AppConfig.model_validate(data)
+
+
+def test_config_with_explicit_stub_provider_and_no_providers_is_valid():
+    # Breaks if the stub stops being selectable by name, or `providers` becomes required.
+    data = _committed_config_data()
+    data["provider"] = "stub"
+    del data["providers"]
+    config = AppConfig.model_validate(data)
+    assert config.provider == "stub"
+    assert config.providers == {}
+
+
 def test_config_names_no_vendor_in_its_schema_fields():
     # Breaks if a vendor block (e.g. a `token_factory` section) is added back to AppConfig: the
     # schema must stay provider-neutral, vendor settings live under `providers`.

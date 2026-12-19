@@ -40,7 +40,7 @@ The core (everything under `src/nemogate/` except `adapters/` and `proof/`) name
 - `src/nemogate/adapters/token_factory/`: the one vendor adapter. `chat.py` (the chat client with the spend handler, `create_chat_model`, `API_KEY_ENV`), `models.py` (`list_model_ids`). `pyproject.toml` registers it as `token_factory` in `[project.entry-points."nemogate.providers"]`. Its packages come from the `nebius` extra. All vendor code, key names and base URLs live here or in `config.yaml` (data), never in the core.
 - Add a provider: write `adapters/<name>/` (or a separate package) with a factory, declare the entry point, put its packages in an extra, set `provider` in the config. No core change.
 - Two providers, one flow: `tests/test_two_providers.py` runs the same guarded Deep Agents graph on the stub and on a fake provider registered with `register_provider`; the outcome is the same and the two configs differ only in `provider` and `providers`. A test that registers a provider restores `providers._REGISTRY` afterwards (monkeypatch), so no registration leaks.
-- Known gap: with no `nebius` extra the name `token_factory` is still listed (the wheel declares the entry point) and asking for it raises a bare `ModuleNotFoundError`. FACTS section 14.
+- With no `nebius` extra the name `token_factory` is still listed (the wheel declares the entry point); asking for it raises `ProviderUnavailableError` (a `ConfigError` through `get_model`) naming the provider and the extra to install, and `provider` is now a required config field with no default, so a config that omits it fails validation instead of falling back to the stub. FACTS section 14.
 
 ## Examples, checks and CI
 
