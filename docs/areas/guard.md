@@ -1,13 +1,13 @@
 # The rule guard and the installable package
 
-Read when you change `Guard`, the rules file, `GuardMiddleware`, packaging, the extras, CI, or the examples. Verified against the code at `ritgh/guard` (2026-11-26). Library facts: `docs/FACTS.md` section 13.
+Read when you change `Guard`, the rules file, `GuardMiddleware`, packaging, the extras, model providers or adapters, CI, or the examples. Verified against the code at `ritgh/guard` (2026-11-26). Library facts: `docs/FACTS.md` section 13.
 
 ## Package layout
 
-The core is a pip-installable package, `nemogate`, built with hatchling (`pyproject.toml`; wheel = `src/nemogate`, test folders excluded). Subpackages: `common`, `ledger`, `oracle`, `gate`, `schemas`, `proof` (was the top-level replay folder) and `repair` (moved in too). Imports are `from nemogate.X`. The folders left at the repo root are `refapp`, `preflight`, `report`, `examples`, `scripts`, `tests`, `docs` and `results`. pytest `pythonpath` is `["src", "."]`.
+The core is a pip-installable package, `nemogate`, built with hatchling (`pyproject.toml`; wheel = `src/nemogate`, test folders excluded). Subpackages: `common`, `ledger`, `oracle`, `gate`, `schemas`, `adapters`, `proof` (was the top-level replay folder) and `repair` (moved in too). Imports are `from nemogate.X`. The folders left at the repo root are `refapp`, `preflight`, `report`, `examples`, `scripts`, `tests`, `docs` and `results`. pytest `pythonpath` is `["src", "."]`.
 
 - Python `>=3.11` (tested on 3.11, 3.12, 3.13). 3.11 gotcha: no backslash inside an f-string expression.
-- Extras: `proof` = `contree-sdk==0.3.6` + `langgraph-checkpoint-sqlite` (the sandbox SDK imports as `contree_sdk`); `import_extra()` in `src/nemogate/proof/__init__.py` raises an ImportError naming `pip install nemogate[proof]`. `repair` is empty today (it exists so the install line stays stable). A core install must not load `nemogate.proof` or `nemogate.repair` (`src/nemogate/gate/tests/test_core_imports.py`).
+- Extras: `nebius` = `openai` + `langchain-openai` (the Token Factory adapter's packages, not core dependencies); `proof` = `contree-sdk==0.3.6` + `langgraph-checkpoint-sqlite` (the sandbox SDK imports as `contree_sdk`); `import_extra()` in `src/nemogate/proof/__init__.py` raises an ImportError naming `pip install nemogate[proof]`. `repair` is empty today (it exists so the install line stays stable). A core install must not load `nemogate.proof` or `nemogate.repair` (`src/nemogate/gate/tests/test_core_imports.py`).
 - `from nemogate import Guard, GuardLoopError` (`src/nemogate/__init__.py`). Importing `nemogate` loads `nemogate.gate`.
 - Source-checkout-only: `config.yaml`, `.env`, the spend log and the proof engine's paths (`record.ROOT`, runner `LEDGER_PATH`/`CONFIG_PATH`/`RUNS_DIR`, git and `uv.lock` hashing) do not work from an installed wheel. `nemogate.common.env.repo_config_path()` and `REPO_ROOT` (`parents[3]`) are the one place that knows.
 
@@ -31,9 +31,20 @@ The core is a pip-installable package, `nemogate`, built with hatchling (`pyproj
 
 The same `src/nemogate/gate/middleware.py` also holds `GateMiddleware` (the experiment gate; see `docs/areas/core.md`). `src/nemogate/gate/policy.py` `_BEFORE_THE_CALL` lists the checks decided before the call: `path_forbidden`, `tool_forbidden`, `approval_before`, `tool_arg_bound`; the block_only and gated arms block `tool_arg_bound` too.
 
+## Model providers and adapters (S7)
+
+The core (everything under `src/nemogate/` except `adapters/` and `proof/`) names no vendor and imports no vendor SDK. `tests/test_core_is_vendor_free.py` and the CI step "Core names no vendor" enforce it; the one allowed token is the run-record field `contree_image` in `schemas/run.py` (waits for slice S8, which abstracts `proof`).
+
+- `src/nemogate/common/providers.py`: the registry. A provider is `factory(role, ProviderSettings) -> BaseChatModel`; `ProviderSettings` has `config`, `model`, `options` (the `providers.<name>` dict), `http_client`, `http_async_client`. `register_provider(name, factory)` adds or replaces one; `get_provider(name)` returns it, loading the installed entry point of that name from the group `nemogate.providers` on first use; `registered_names()` lists both. An unknown name raises `UnknownProviderError`, which `get_model` turns into a `ConfigError` that lists the names. `stub` is registered by `common/llm.py`.
+- `get_model(role)` (`src/nemogate/common/llm.py`): not live, the stub; live, the factory for `config.provider`. The config says `provider: <name>` and `providers: {<name>: {...}}`. Config validation, the safe-config hash check and the spend guard run before the factory is called and are the same for every provider.
+- `src/nemogate/adapters/token_factory/`: the one vendor adapter. `chat.py` (the chat client with the spend handler, `create_chat_model`, `API_KEY_ENV`), `models.py` (`list_model_ids`). `pyproject.toml` registers it as `token_factory` in `[project.entry-points."nemogate.providers"]`. Its packages come from the `nebius` extra. All vendor code, key names and base URLs live here or in `config.yaml` (data), never in the core.
+- Add a provider: write `adapters/<name>/` (or a separate package) with a factory, declare the entry point, put its packages in an extra, set `provider` in the config. No core change.
+- Two providers, one flow: `tests/test_two_providers.py` runs the same guarded Deep Agents graph on the stub and on a fake provider registered with `register_provider`; the outcome is the same and the two configs differ only in `provider` and `providers`. A test that registers a provider restores `providers._REGISTRY` afterwards (monkeypatch), so no registration leaks.
+- Known gap: with no `nebius` extra the name `token_factory` is still listed (the wheel declares the entry point) and asking for it raises a bare `ModuleNotFoundError`. FACTS section 14.
+
 ## Examples, checks and CI
 
-- `examples/quickstart/{app.py,rules.yaml}`: the README quickstart, offline with a scripted model. `scripts/fresh_venv_check.sh` builds the wheel, installs it in a fresh venv, checks that neither `contree` nor `contree_sdk` imports, diffs the README code block against `examples/quickstart/app.py`, runs it (SC-002).
+- `examples/quickstart/{app.py,rules.yaml}`: the README quickstart, offline with a scripted model. `scripts/fresh_venv_check.sh` builds the wheel and diffs the README code block against `examples/quickstart/app.py` (SC-002). Leg 1 installs it with no extras in a fresh venv, checks that none of `openai`, `langchain_openai`, `contree`, `contree_sdk`, `tavily` imports, imports `nemogate`, runs the quickstart and checks that no vendor package got imported by it (SC-004). Leg 2 installs it with the `nebius` extra, checks `openai`, `langchain_openai` and the `token_factory` entry point, that the sandbox SDK is still absent, and runs the quickstart again. It needs the network for uv, or a warm uv cache with `UV_OFFLINE=1`.
 - `examples/third_party/` + `tests/test_third_party.py`: an app that takes only `Guard` (SC-001). `src/nemogate/gate/tests/test_guard_three_hop.py`: the 3-hop chain (SC-003). `src/nemogate/proof/tests/test_audit.py` scans `examples/` and exempts these two folders from the saved-run file list (size and secret scans still apply).
 - `scripts/spike_311.sh` and `scripts/spike_311.py`: the day-0 spike behind FACTS section 13 (offline).
 - CI: `.github/workflows/ci.yml`: matrix 3.11/3.12/3.13 (`uv sync`, ruff check, ruff format check, pytest with the 8 known golden-byte report tests deselected) plus a non-blocking `guard-latest` job that upgrades `deepagents` and runs `src/nemogate/gate`.
