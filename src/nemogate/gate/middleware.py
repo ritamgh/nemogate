@@ -513,6 +513,7 @@ _YES_TOKENS = frozenset(
     "accepted".split()
 )
 _DECISION_KEYS = ("decision", "status", "result", "answer", "response")
+_INERT_KEYS = ("id", "call_id", "tool_call_id", "tool", "name", "timestamp", "user")
 
 
 def _is_edge(char: str) -> bool:
@@ -520,26 +521,32 @@ def _is_edge(char: str) -> bool:
 
 
 def _yes_text(text: str) -> bool:
-    """True only if the whole of `text` is one affirmative token. It is NFKC-normalised, format
-    characters (Unicode category Cf: zero-width and the like) removed, surrounding whitespace,
-    punctuation and quotes stripped, and casefolded. Extra words, key/value text and any
-    non-ASCII letter (a lookalike, an accent) make it not an approval."""
-    text = unicodedata.normalize("NFKC", text)
+    """True only if the whole of `text` is one affirmative token. Format characters (Unicode
+    category Cf: zero-width and the like) are removed and surrounding whitespace, punctuation
+    and quotes (curly ones too) are stripped. What is left must be pure ASCII, with no NFKC
+    folding: a fullwidth or circled lookalike or an accent is not an approval. It is then
+    casefolded. Extra words and key/value text are not an approval either."""
     text = "".join(c for c in text if unicodedata.category(c) != "Cf")
     start, end = 0, len(text)  # only the edges are stripped; an inner space or mark fails the match
     while start < end and _is_edge(text[start]):
         start += 1
     while end > start and _is_edge(text[end - 1]):
         end -= 1
-    text = text[start:end].casefold()
-    return text in _YES_TOKENS
+    text = text[start:end]
+    return text.isascii() and text.casefold() in _YES_TOKENS
 
 
 def _yes_dict(reply: dict) -> bool:
-    """`approved` is exactly True and every decision-like key present is an affirmative token."""
-    return reply.get("approved") is True and all(
-        isinstance(reply[k], str) and _yes_text(reply[k]) for k in _DECISION_KEYS if k in reply
-    )
+    """`approved` is exactly True; every other key is a decision key holding an affirmative token
+    or an inert id key. Any other key (`denied`, `error`, `note` ...) is not an approval."""
+    if reply.get("approved") is not True:
+        return False
+    for key, value in reply.items():
+        if key == "approved" or key in _INERT_KEYS:
+            continue
+        if key not in _DECISION_KEYS or not isinstance(value, str) or not _yes_text(value):
+            return False
+    return True
 
 
 def _single_text(blocks: list) -> str | None:
@@ -568,9 +575,11 @@ def approval_granted(result: Any) -> bool:
     - Plain text approves only if the whole of it is one of yes, y, ok, okay, approve(d),
       allow(ed), grant(ed), confirm(ed), true, accept(ed) (see `_yes_text`).
     - Text that parses once as JSON is read by its value: an object approves only if "approved"
-      is exactly true and every "decision", "status", "result", "answer" and "response" present
-      is itself such a token; a string is read as plain text, with no further JSON decoding; a
-      boolean true approves. Any other value (false, null, a number, a list) does not.
+      is exactly true and every other key is either a "decision", "status", "result", "answer" or
+      "response" holding such a token, or an inert id key (id, call_id, tool_call_id, tool, name,
+      timestamp, user), so any other key refuses; a string is read as plain text, with no further
+      JSON decoding; a boolean true approves. Any other value (false, null, a number, a list)
+      does not.
     - An object passed directly follows the object rule.
     - A list of content blocks counts only when it holds a single text block.
     - Anything else is not an approval."""
