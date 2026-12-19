@@ -171,15 +171,15 @@ def test_the_run_makes_only_the_apps_own_model_calls_and_never_asks_for_a_model(
 
 
 # Fails if model-client code gets into the guard's files: `get_model(` is called only in the
-# pipeline's gate/__init__.py (the experiment gate), the OpenAI client is imported only by
-# operators.py, and the guard's own files (guard, middleware, policy, state, trace) have neither.
-def test_only_the_experiment_gate_and_its_operators_touch_a_model_client():
+# pipeline's gate/__init__.py (the experiment gate), and no gate file names a vendor client (the
+# provider adapters hold them all).
+def test_only_the_experiment_gate_touches_a_model_client():
     gate = ROOT / "src" / "nemogate" / "gate"
     files = sorted(gate.glob("*.py"))
     asks = {f.name for f in files if re.search(r"\bget_model\(", f.read_text())}
     clients = {f.name for f in files if re.search(r"ChatOpenAI|langchain_openai", f.read_text())}
     assert asks == {"__init__.py"}
-    assert clients == {"operators.py"}
+    assert clients == set()
 
 
 # Fails if the example app starts importing the pipeline (refapp, replay, gate internals):

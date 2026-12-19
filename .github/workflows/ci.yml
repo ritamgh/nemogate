@@ -25,6 +25,15 @@ jobs:
       - run: uv sync
       - run: uv run ruff check .
       - run: uv run ruff format --check .
+      # The core (everything under src/nemogate except adapters/ and proof/) names no vendor.
+      # One exception: the run-record field contree_image in schemas/run.py, which belongs to the
+      # optional proof extra and waits for slice S8; only that token in only that file is allowed.
+      - name: Core names no vendor
+        run: |
+          core="src/nemogate/common src/nemogate/gate src/nemogate/ledger src/nemogate/oracle src/nemogate/schemas src/nemogate/repair"
+          vendors='nebius|token.?factory|nemotron|nvidia|contree|openai|tavily'
+          if grep -rniE "$vendors" $core --include='*.py' --include='*.yaml' --include='*.txt' --include='*.md' --exclude-dir=tests --exclude-dir=fixtures | grep -v '^src/nemogate/schemas/run.py:'; then exit 1; fi
+          if grep -niP 'contree(?!_image)|nebius|token.?factory|nemotron|nvidia|openai|tavily' src/nemogate/schemas/run.py; then exit 1; fi
       # Unit tests use the stub model; no secrets and no NEMOGATE_LIVE here.
       # The --deselect list below is the 8 golden-byte tests that fail on main today:
       # known, fix tracked: report golden bytes. Nothing else is deselected.

@@ -955,9 +955,7 @@ dependencies = [
     { name = "httpx" },
     { name = "langchain" },
     { name = "langchain-core" },
-    { name = "langchain-openai" },
     { name = "langgraph" },
-    { name = "openai" },
     { name = "pydantic" },
     { name = "pyyaml" },
 ]
@@ -974,7 +972,7 @@ proof = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "nemogate", extra = ["proof"] },
+    { name = "nemogate", extra = ["nebius", "proof"] },
     { name = "pytest" },
     { name = "ruff" },
     { name = "tavily-python" },
@@ -987,11 +985,9 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "langchain", specifier = ">=1.4.4" },
     { name = "langchain-core", specifier = ">=1.6.9" },
-    { name = "langchain-openai", specifier = ">=1.7.0" },
     { name = "langchain-openai", marker = "extra == 'nebius'", specifier = ">=1.7.0" },
     { name = "langgraph", specifier = ">=1.2.14" },
     { name = "langgraph-checkpoint-sqlite", marker = "extra == 'proof'", specifier = ">=3.1.1" },
-    { name = "openai", specifier = ">=3.27.0" },
     { name = "openai", marker = "extra == 'nebius'", specifier = ">=3.27.0" },
     { name = "pydantic", specifier = ">=2.14.0" },
     { name = "pyyaml", specifier = ">=6.0.3" },
@@ -1000,7 +996,7 @@ provides-extras = ["nebius", "proof", "repair"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "nemogate", extras = ["proof", "repair"] },
+    { name = "nemogate", extras = ["nebius", "proof", "repair"] },
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "ruff", specifier = ">=0.16.10" },
     { name = "tavily-python", specifier = ">=0.8.5" },
