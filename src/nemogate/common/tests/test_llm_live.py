@@ -58,7 +58,7 @@ def test_live_without_a_key_names_the_variable(monkeypatch, config_path, value):
         ("models__sut__id", "id"),
         ("models__sut__input_usd_per_mtok", "input_usd_per_mtok"),
         ("models__sut__output_usd_per_mtok", "output_usd_per_mtok"),
-        ("token_factory__base_url", "base_url"),
+        ("providers__token_factory__base_url", "base_url"),
         ("safe_config__response_format", "response_format"),
         ("safe_config__thinking", "thinking"),
         ("safe_config__hash", "hash"),
@@ -69,6 +69,14 @@ def test_live_with_a_null_field_raises_config_error_naming_it(live, tmp_path, ov
     # config, or the error doesn't say which field.
     path = write_config(tmp_path / "null.yaml", **{override: None})
     with pytest.raises(ConfigError, match=field):
+        get_model("sut", config_path=path)
+
+
+def test_live_with_a_blank_base_url_raises_config_error(live, tmp_path):
+    # Breaks if a blank URL reaches the client now that the schema (free-form provider settings)
+    # no longer rejects it.
+    path = write_config(tmp_path / "blank.yaml", providers__token_factory__base_url=" ")
+    with pytest.raises(ConfigError, match="base_url"):
         get_model("sut", config_path=path)
 
 

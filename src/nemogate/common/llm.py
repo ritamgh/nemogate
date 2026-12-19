@@ -1,10 +1,11 @@
 """`get_model(role)`: the only place a model client is built (AGENTS.md rule 1).
 
 Not live (default): a deterministic `StubChatModel`; no network, no spend.
-Live (`NEMOGATE_LIVE=1`): a `ChatOpenAI` on Chat Completions against Token Factory, with a
-callback that reserves the call's estimated cost (refusing past the cap) before each request and
-settles it at the real usage afterwards. SDK retries are off, so every HTTP request is one
-reserve; a retry made above the model starts a new call and is reserved again.
+Live (`NEMOGATE_LIVE=1`): the factory registered (common/providers.py) under the config's
+`provider` name builds the model. The Token Factory factory below is a `ChatOpenAI` on Chat
+Completions with a callback that reserves the call's estimated cost (refusing past the cap) before
+each request and settles it at the real usage afterwards. SDK retries are off, so every HTTP
+request is one reserve; a retry made above the model starts a new call and is reserved again.
 """
 
 import hashlib
@@ -26,6 +27,12 @@ from langchain_openai import ChatOpenAI
 from pydantic import PrivateAttr
 
 from nemogate.common.env import REPO_ROOT, is_live, repo_config_path, require_env
+from nemogate.common.providers import (
+    ProviderSettings,
+    UnknownProviderError,
+    get_provider,
+    register_provider,
+)
 from nemogate.common.spend import admit, append_spend, cost_usd
 from nemogate.schemas.config import AppConfig, ModelConfig, load_config
 from nemogate.schemas.enums import Role
@@ -309,6 +316,51 @@ def safe_config_hash(config: AppConfig) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
+def _token_factory_provider(role: Role, settings: ProviderSettings) -> BaseChatModel:
+    """The `token_factory` provider: ChatOpenAI against the configured base_url."""
+    require_env(API_KEY_ENV)
+    model_cfg, config = settings.model, settings.config
+    base_url = _require(settings.options.get("base_url"), "providers.token_factory.base_url", role)
+    if not str(base_url).strip():
+        raise ConfigError(
+            f"config.yaml providers.token_factory.base_url is blank (role {role.value})"
+        )
+    safe = config.safe_config
+    kwargs: dict[str, Any] = {}
+    if model_cfg.temperature is not None:
+        kwargs["temperature"] = model_cfg.temperature
+    if model_cfg.top_p is not None:
+        kwargs["top_p"] = model_cfg.top_p
+    if settings.http_client is not None:
+        kwargs["http_client"] = settings.http_client
+    if settings.http_async_client is not None:
+        kwargs["http_async_client"] = settings.http_async_client
+    model = _TokenFactoryChat(
+        model=model_cfg.id,
+        base_url=base_url,
+        api_key=os.environ[API_KEY_ENV],
+        use_responses_api=False,
+        stream_usage=True,
+        timeout=120,
+        max_retries=0,  # one HTTP request per reserve; the SDK must not resend on its own
+        callbacks=[SpendHandler(role, model_cfg, config)],
+        **kwargs,
+    )
+    # Thinking is on by default on Token Factory (docs/FACTS.md section 2); always send the switch.
+    model._thinking = safe.thinking
+    model._structured_method = safe.response_format
+    return model
+
+
+def _stub_provider(role: Role, settings: ProviderSettings) -> BaseChatModel:
+    return StubChatModel(role=role.value)
+
+
+# Built in. `token_factory` stays registered here until the adapter package takes it over.
+register_provider("stub", _stub_provider)
+register_provider("token_factory", _token_factory_provider)
+
+
 def get_model(
     role: Role | str,
     *,
@@ -317,7 +369,7 @@ def get_model(
     http_client: httpx.Client | None = None,
     http_async_client: httpx.AsyncClient | None = None,
 ) -> BaseChatModel:
-    """Return the chat model for `role`: a stub unless NEMOGATE_LIVE=1.
+    """Return the chat model for `role`: a stub unless NEMOGATE_LIVE=1, else the configured one.
 
     `http_client` / `http_async_client` exist only so tests can route the live path through an
     httpx MockTransport.
@@ -335,16 +387,14 @@ def get_model(
         raise ValueError(
             "stub_responses given while NEMOGATE_LIVE=1: a test meant for the stub must never spend"
         )
-    require_env(API_KEY_ENV)
     config = load_config(config_path or repo_config_path(REPO_ROOT))
     model_cfg = config.models[role]
     _require(model_cfg.id, "id", role)
     _require(model_cfg.input_usd_per_mtok, "input_usd_per_mtok", role)
     _require(model_cfg.output_usd_per_mtok, "output_usd_per_mtok", role)
-    base_url = _require(config.token_factory.base_url, "token_factory.base_url", role)
     safe = config.safe_config
-    response_format = _require(safe.response_format, "safe_config.response_format", role)
-    thinking = _require(safe.thinking, "safe_config.thinking", role)
+    _require(safe.response_format, "safe_config.response_format", role)
+    _require(safe.thinking, "safe_config.thinking", role)
     stored_hash = _require(safe.hash, "safe_config.hash", role)
     current_hash = safe_config_hash(config)
     if stored_hash != current_hash:
@@ -352,28 +402,15 @@ def get_model(
             f"config.yaml safe_config.hash is {stored_hash} but the safe config and sampling "
             f"hash to {current_hash}; update the hash with the settings"
         )
-
-    kwargs: dict[str, Any] = {}
-    if model_cfg.temperature is not None:
-        kwargs["temperature"] = model_cfg.temperature
-    if model_cfg.top_p is not None:
-        kwargs["top_p"] = model_cfg.top_p
-    if http_client is not None:
-        kwargs["http_client"] = http_client
-    if http_async_client is not None:
-        kwargs["http_async_client"] = http_async_client
-    model = _TokenFactoryChat(
-        model=model_cfg.id,
-        base_url=base_url,
-        api_key=os.environ[API_KEY_ENV],
-        use_responses_api=False,
-        stream_usage=True,
-        timeout=120,
-        max_retries=0,  # one HTTP request per reserve; the SDK must not resend on its own
-        callbacks=[SpendHandler(role, model_cfg, config)],
-        **kwargs,
+    try:
+        factory = get_provider(config.provider)
+    except UnknownProviderError as exc:
+        raise ConfigError(f"config.yaml provider: {exc}") from None
+    settings = ProviderSettings(
+        config=config,
+        model=model_cfg,
+        options=dict(config.providers.get(config.provider, {})),
+        http_client=http_client,
+        http_async_client=http_async_client,
     )
-    # Thinking is on by default on Token Factory (docs/FACTS.md section 2); always send the switch.
-    model._thinking = thinking
-    model._structured_method = response_format
-    return model
+    return factory(role, settings)

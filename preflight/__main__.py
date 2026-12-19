@@ -124,9 +124,10 @@ def main(
 
     served, list_error = None, None
     try:
-        if config.token_factory.base_url is None:
-            raise RuntimeError("config.yaml has no token_factory.base_url")
-        served = set(list_ids(config.token_factory.base_url))
+        base_url = config.providers.get("token_factory", {}).get("base_url")
+        if base_url is None:
+            raise RuntimeError("config.yaml has no providers.token_factory.base_url")
+        served = set(list_ids(base_url))
     except RuntimeError as exc:
         list_error = str(exc)
     with variant_models(args.config) as built:
