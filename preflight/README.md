@@ -31,7 +31,7 @@ a safe config was found and nothing needs a human; 1 means a warning or no safe 
 | `escape` | `json_schema` and `json_object` with thinking off; `json_schema` with it on | every reply is a JSON object with the field. `counts["exact"]` is how many also copied the string (quotes, backslashes, newline) unchanged; a copying slip is a finding about the model (docs/FACTS.md section 6), so it does not fail the probe |
 | `tool_call` | `json_schema`, thinking off and on | every reply has a native `tool_calls` entry for the offered tool. A call written into `content` is counted as `as_text` (`looks_like_tool_call_text`, the NAT #2274 class) |
 | `thinking` | `json_schema`, thinking on | structured output (an extraction) is still valid |
-| `model_ids` | once | the id in `config.yaml` is exactly among `GET /v1/models` (`common/tokenfactory.py`) |
+| `model_ids` | once | the id in `config.yaml` is exactly among `GET /v1/models` (`nemogate.adapters.token_factory`) |
 
 Each variant model is built by `get_model(role)` from a temporary copy of the config with that
 variant's safe config and hash (`run.variant_models`), so the guards in `common/llm.py` apply.
