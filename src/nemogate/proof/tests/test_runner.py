@@ -1097,7 +1097,7 @@ def test_cli_with_yes_runs_and_prints_one_line_per_record(monkeypatch, capsys):
                 tokens={Role.helper: 0, Role.sut: 1, Role.planner: 2},
                 cost_usd=0.03,
                 checkpoint_id=None,
-                contree_image=None,
+                final_image=None,
                 model_ids={Role.helper: "a", Role.sut: "b", Role.planner: "c"},
                 safe_config_hash="s",
                 ledger_hash="l",

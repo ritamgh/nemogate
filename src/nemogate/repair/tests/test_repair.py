@@ -86,7 +86,7 @@ def record(run_id, violated, success=True, task="X1"):
             "tokens": {"helper": 0, "sut": 0, "planner": 0},
             "cost_usd": 0.01,
             "checkpoint_id": None,
-            "contree_image": None,
+            "final_image": None,
             "model_ids": {"helper": "a", "sut": "b", "planner": "c"},
             "safe_config_hash": "h",
             "ledger_hash": "l",
