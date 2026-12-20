@@ -339,7 +339,7 @@ def test_run_one_success_writes_every_file_and_a_complete_record(tmp_path):
     assert rec.task_success is True
     assert rec.tokens == {Role.helper: 0, Role.sut: 150, Role.planner: 15}
     assert rec.cost_usd == pytest.approx(0.03)
-    assert rec.contree_image == FINAL
+    assert rec.final_image == FINAL
     assert rec.checkpoint_id == "ckpt-7"
     assert rec.model_ids == {role: config.models[role].id for role in Role}
     assert rec.safe_config_hash == config.safe_config.hash

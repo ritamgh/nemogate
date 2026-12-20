@@ -26,8 +26,8 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       # The core (everything under src/nemogate except adapters/ and proof/) names no vendor.
-      # One exception: the run-record field contree_image in schemas/run.py, which belongs to the
-      # optional proof extra and waits for slice S8; only that token in only that file is allowed.
+      # One exception: the legacy read alias contree_image in schemas/run.py, kept so old run
+      # records still load; only that token in only that file is allowed.
       - name: Core names no vendor
         run: |
           core="src/nemogate/common src/nemogate/gate src/nemogate/ledger src/nemogate/oracle src/nemogate/schemas src/nemogate/repair"

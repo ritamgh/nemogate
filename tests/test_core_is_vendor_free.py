@@ -13,9 +13,8 @@ ROOT = Path(__file__).resolve().parent.parent
 CORE_DIRS = ("common", "gate", "ledger", "oracle", "schemas", "repair")
 VENDOR = re.compile(r"nebius|token.?factory|nemotron|nvidia|contree|openai|tavily", re.IGNORECASE)
 SUFFIXES = {".py", ".yaml", ".txt", ".md"}
-# The one exception: the run-record field `contree_image` in schemas/run.py belongs to the
-# optional `proof` extra. Renaming it touches records, proof, refapp and report, so it waits for
-# slice S8, which abstracts proof. Do not widen this list.
+# The one exception: the legacy read alias `contree_image` in schemas/run.py, kept so run
+# records written before the field became `final_image` still load. Do not widen this list.
 ALLOWED = {("src/nemogate/schemas/run.py", "contree_image")}
 
 VENDOR_MODULES = {"openai", "langchain_openai", "contree_sdk", "tavily"}

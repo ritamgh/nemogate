@@ -491,7 +491,7 @@ class Runner:
             tokens=tokens,
             cost_usd=cost,
             checkpoint_id=checkpoint_id,
-            contree_image=final,
+            final_image=final,
             **repro,
         )
         record.write_json(run_dir / "record.json", run_record)

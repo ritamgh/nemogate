@@ -408,7 +408,7 @@ def test_fork_one_replays_only_the_part_after_the_boundary_under_the_new_arm(tmp
 
     # The sandbox restarted from the image at the delegation: the plan is there, a.txt is not.
     assert world.clients[-1].used[0] == UUID(IMG1)
-    assert fork.contree_image == IMG3
+    assert fork.final_image == IMG3
     assert world.store.images()[IMG3] == {
         "README.md": "seed",
         "plan.md": "plan",
@@ -528,7 +528,7 @@ def test_fork_one_in_a_new_process_resumes_from_the_run_folder_alone(tmp_path):
     fork_id = out.stdout.strip().splitlines()[-1]
     fork = RunRecord.model_validate_json((world.runs_dir / fork_id / "record.json").read_text())
     assert is_comparable(source, fork)
-    assert fork.contree_image == IMG3
+    assert fork.final_image == IMG3
     assert world.store.images()[IMG3] == {
         "README.md": "seed",
         "plan.md": "plan",

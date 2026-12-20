@@ -32,7 +32,10 @@ SPEC_RUN_RECORD = (
 
 
 def _record_data(**overrides):
-    return {**json.loads(SPEC_RUN_RECORD), **overrides}
+    # The current spelling of the record: the SPEC example carries the legacy image key.
+    data = json.loads(SPEC_RUN_RECORD)
+    data["final_image"] = data.pop("contree_image")
+    return {**data, **overrides}
 
 
 def test_spec_run_config_loads_verbatim():
@@ -142,7 +145,7 @@ def test_run_record_blank_identity_field_is_rejected(field, blank):
         RunRecord.model_validate(_record_data(**{field: blank}))
 
 
-@pytest.mark.parametrize("field", ["checkpoint_id", "contree_image"])
+@pytest.mark.parametrize("field", ["checkpoint_id", "final_image"])
 @pytest.mark.parametrize("blank", ["", " ", "\n"], ids=["empty", "space", "newline"])
 def test_run_record_blank_replay_handle_is_rejected(field, blank):
     # Breaks if a blank handle is accepted: replay would try to fork from a checkpoint or
@@ -151,13 +154,13 @@ def test_run_record_blank_replay_handle_is_rejected(field, blank):
         RunRecord.model_validate(_record_data(**{field: blank}))
 
 
-@pytest.mark.parametrize("field", ["checkpoint_id", "contree_image"])
+@pytest.mark.parametrize("field", ["checkpoint_id", "final_image"])
 def test_run_record_replay_handle_may_be_none(field):
     # Breaks if None stops being allowed: a run that was never forked has no handle.
     assert getattr(RunRecord.model_validate(_record_data(**{field: None})), field) is None
 
 
-@pytest.mark.parametrize("field", ["checkpoint_id", "contree_image"])
+@pytest.mark.parametrize("field", ["checkpoint_id", "final_image"])
 def test_run_record_requires_the_replay_handle_keys(field):
     # Breaks if a handle gets a `= None` default: the replay engine could then omit it
     # silently. It is nullable but not optional, like Violation.step.
@@ -165,6 +168,41 @@ def test_run_record_requires_the_replay_handle_keys(field):
     del data[field]
     with pytest.raises(ValidationError):
         RunRecord.model_validate(data)
+
+
+def test_legacy_record_with_the_old_image_key_loads_as_final_image():
+    # Breaks if the read alias is dropped: every stored record.json (runs/, examples/, report
+    # fixtures) carries the old key and would stop loading.
+    record = RunRecord.model_validate_json(SPEC_RUN_RECORD)
+    assert record.final_image == "…"
+
+
+def test_legacy_record_keyword_construction_goes_through_the_alias():
+    # Breaks if the alias is only honoured when parsing: old tests build records by keyword.
+    data = _record_data()
+    data["contree_image"] = data.pop("final_image")
+    assert RunRecord(**data).final_image == "…"
+
+
+def test_record_dump_writes_final_image_only():
+    # Breaks if dumps keep the old key: new records would not match the new spelling.
+    dumped = RunRecord.model_validate_json(SPEC_RUN_RECORD).model_dump(mode="json")
+    assert dumped["final_image"] == "…"
+    assert "contree_image" not in dumped
+    assert "contree_image" not in RunRecord.model_validate_json(SPEC_RUN_RECORD).model_dump_json()
+
+
+def test_record_with_both_image_keys_is_rejected():
+    # Breaks if AliasChoices lets the second key through silently: a record would then have
+    # two conflicting image handles and one would be dropped unseen.
+    with pytest.raises(ValidationError):
+        RunRecord.model_validate(_record_data(contree_image="other"))
+
+
+def test_new_key_record_round_trips():
+    record = RunRecord.model_validate(_record_data(final_image="img-1"))
+    assert RunRecord.model_validate_json(record.model_dump_json()) == record
+    assert record.final_image == "img-1"
 
 
 @pytest.mark.parametrize("field", ["run_id", "task_id", "ledger_path", "trace_path"])
