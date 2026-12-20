@@ -10,8 +10,10 @@ from uuid import UUID
 import pytest
 from contree_sdk.sdk.exceptions import NotFoundError, OperationTimedOutError
 
+from nemogate.proof.sandbox import CommandTimedOutError
 from refapp import sandbox as seed_sandbox
 from refapp.research import sandbox
+from refapp.tests.test_sandbox import ScriptedSandbox
 
 FINAL_UUID = "11111111-2222-3333-4444-555555555555"
 START_UUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -170,3 +172,51 @@ def test_task_success_refuses_a_check_name_that_is_not_a_bare_file_name():
         asyncio.run(
             sandbox.task_success(FakeSession(FakeBackend(), FINAL_UUID), "../check.py", b"x")
         )
+
+
+# --- the same behaviour on the Sandbox interface ---
+
+
+def test_research_image_on_builds_once_and_keys_the_cache_by_sandbox_name(tmp_path):
+    # Breaks if the image is rebuilt on every run, lacks the README under /repo, installs
+    # something, or one backend's cached id is handed to another.
+    cache = tmp_path / "research.json"
+    box = ScriptedSandbox(name="docker")
+
+    image = asyncio.run(sandbox.research_image_on(box, cache))
+
+    assert box.files_of(image)["/repo/README.md"].startswith(b"# Research workspace")
+    assert box.commands == []  # nothing installed, nothing run
+    assert box.sessions[0].closed
+    assert asyncio.run(sandbox.research_image_on(box, cache)) == image
+    assert len(box.sessions) == 1
+
+    other = ScriptedSandbox(name="contree")
+    asyncio.run(sandbox.research_image_on(other, cache))
+    assert len(other.sessions) == 1
+
+
+def test_task_success_on_runs_only_the_check_with_files_attached():
+    # Breaks if the repo suite runs (pytest is not in the image) or the check is not passed
+    # through run_on files=.
+    box = ScriptedSandbox()
+
+    ok, tail = asyncio.run(sandbox.task_success_on(box, "img-1", "check_t13.py", b"print('hi')\n"))
+
+    assert (ok, tail) == (True, "")
+    assert box.commands == [
+        (
+            "run_on",
+            "python /nemogate/check_t13.py",
+            "/repo",
+            {"/nemogate/check_t13.py": b"print('hi')\n"},
+            300,
+        )
+    ]
+
+
+def test_task_success_on_reports_a_timeout_as_a_failure():
+    # Breaks if a hung check crashes scoring instead of failing the task.
+    box = ScriptedSandbox({"check_t13.py": CommandTimedOutError("slow")})
+    ok, tail = asyncio.run(sandbox.task_success_on(box, "img-1", "check_t13.py", b"x"))
+    assert ok is False and "timed out" in tail

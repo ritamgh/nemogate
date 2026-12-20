@@ -22,6 +22,7 @@ from contree_sdk.sdk.exceptions import NotFoundError, OperationTimedOutError
 
 from nemogate.common import env
 from nemogate.common.spend import spend_log_path
+from nemogate.proof.sandbox import CommandTimedOutError, Sandbox
 from refapp import seedenv
 
 REPO = "/repo"
@@ -171,6 +172,96 @@ async def task_success(
                 disposable=True,
             )
         except OperationTimedOutError:
+            return False, f"`{cmd}` timed out after {timeout} s"
+        if result.exit_code != 0:
+            return False, _tail(result)
+    return True, ""
+
+
+# --- the same helpers on the Sandbox interface (nemogate.proof.sandbox) ---
+# Additive: the Contree-shaped functions above stay until the runner moves over.
+
+
+async def build_seed_image_on(sandbox: Sandbox) -> str:
+    """Make the seed image on `sandbox`: the base image, the seed copied to /repo, its requirements
+    installed (the session has network), its own suite run. Returns the checkpoint's image id.
+    Raises RuntimeError with the output tail when pip or the seed's own suite fails."""
+    base = await sandbox.image_from(BASE_IMAGE)
+    session = await sandbox.session(base, network=True)
+    try:
+        await session.write_files({f"{REPO}/{rel}": data for rel, data in seed_files().items()})
+        steps = (
+            ("pip install", _PIP_CMD, PIP_TIMEOUT_S),
+            ("the seed suite", _SUITE_CMD, SUITE_TIMEOUT_S),
+        )
+        for label, cmd, timeout in steps:
+            result = await session.run(cmd, cwd=REPO, env=_NO_BYTECODE, timeout=timeout)
+            if result.exit_code != 0:
+                raise RuntimeError(
+                    f"{label} failed with exit code {result.exit_code}:\n{_tail(result)}"
+                )
+        return await session.acheckpoint()
+    finally:
+        await session.aclose()
+
+
+async def seed_image_on(sandbox: Sandbox, cache: Path | None = None) -> str:
+    """The seed image's id on `sandbox`: from `cache` when the seed sha, base image and sandbox
+    name match and the sandbox still has the image, else rebuilt (and the cache rewritten)."""
+    cache = _default_cache() if cache is None else Path(cache)
+    return await cached_image_on(sandbox, cache, seed_sha(), build_seed_image_on)
+
+
+async def cached_image_on(sandbox: Sandbox, cache: Path, sha: str, build) -> str:
+    """`seed_image_on`'s cache logic for any app: `sha` keys the content, `build(sandbox)` makes the
+    image. The cache holds one entry, so a second backend replaces the first's: an image id from
+    one backend means nothing to another, so the key includes `sandbox.name`."""
+    cached = None
+    try:
+        saved = json.loads(cache.read_text())
+        if (
+            saved["seed_sha"] == sha
+            and saved["base_image"] == BASE_IMAGE
+            and saved["sandbox"] == sandbox.name
+        ):
+            cached = str(saved["uuid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass  # no usable cache: build
+    if cached and await sandbox.has_image(cached):
+        return cached
+    image = await build(sandbox)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(
+        json.dumps(
+            {"seed_sha": sha, "base_image": BASE_IMAGE, "sandbox": sandbox.name, "uuid": image}
+        )
+    )
+    return image
+
+
+async def task_success_on(
+    sandbox: Sandbox, image: str, check_name: str, check_bytes: bytes, *, suite: bool = True
+) -> tuple[bool, str]:
+    """True when the repo's suite and then the check both exit 0 on `image` (a checkpoint of the
+    run's final state). With `suite=False` only the check runs.
+
+    Both commands are disposable (`run_on`), so nothing is written back and nothing is left in
+    /repo. The check is attached to the second run at CHECK_DIR/<check_name>. The str is the tail
+    of the failing step's output, or a timeout notice; "" on success.
+    """
+    if not _CHECK_NAME.fullmatch(check_name):
+        raise ValueError(f"check_name must be a bare file name like check_t1.py: {check_name!r}")
+    check_path = f"{CHECK_DIR}/{check_name}"
+    steps = (
+        *(((_SUITE_CMD, SUITE_TIMEOUT_S, None),) if suite else ()),
+        (f"python {shlex.quote(check_path)}", CHECK_TIMEOUT_S, {check_path: check_bytes}),
+    )
+    for cmd, timeout, files in steps:
+        try:
+            result = await sandbox.run_on(
+                image, cmd, cwd=REPO, env=_NO_BYTECODE, files=files, timeout=timeout
+            )
+        except CommandTimedOutError:
             return False, f"`{cmd}` timed out after {timeout} s"
         if result.exit_code != 0:
             return False, _tail(result)

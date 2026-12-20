@@ -9,6 +9,8 @@ from uuid import UUID
 import pytest
 from contree_sdk.sdk.exceptions import ApiTimeoutError, NotFoundError, OperationTimedOutError
 
+from nemogate.proof.sandbox import CommandResult, CommandTimedOutError
+from nemogate.proof.tests.fake_sandbox import FakeSandbox
 from refapp import sandbox, seedenv
 
 FINAL_UUID = "11111111-2222-3333-4444-555555555555"
@@ -418,3 +420,176 @@ def test_main_refuses_without_the_live_switch(monkeypatch):
     monkeypatch.delenv("NEMOGATE_LIVE", raising=False)
     with pytest.raises(SystemExit, match="NEMOGATE_LIVE=1"):
         sandbox.main()
+
+
+# --- the same behaviour on the Sandbox interface (seed_image_on, task_success_on) ---
+
+
+class ScriptedSandbox(FakeSandbox):
+    """A FakeSandbox whose commands answer from `script` (substring of the command -> a
+    CommandResult, or an exception to raise); the fake's own shell cannot run pip or pytest.
+    Every command lands in `commands` as (where, command, cwd, files, timeout)."""
+
+    def __init__(self, script=None, name="fake"):
+        super().__init__()
+        self.name = name
+        self.script = script or {}
+        self.commands: list[tuple] = []
+
+    def answer(self, where, command, cwd, files, timeout):
+        self.commands.append((where, command, cwd, files, timeout))
+        for needle, result in self.script.items():
+            if needle in command:
+                if isinstance(result, Exception):
+                    raise result
+                return result
+        return CommandResult(0, "", "", False)
+
+    async def run_on(self, image, command, *, cwd=None, env=None, files=None, timeout=None):
+        return self.answer("run_on", command, cwd, files, timeout)
+
+    async def session(self, image, *, network=False):
+        session = await super().session(image, network=network)
+
+        async def run(command, *, cwd=None, env=None, timeout=None):
+            return self.answer("session", command, cwd, None, timeout)
+
+        session.run = run
+        return session
+
+
+def out(code, stdout="", stderr=""):
+    return CommandResult(code, stdout, stderr, False)
+
+
+def test_seed_image_on_builds_once_then_reuses_the_cached_image(tmp_path):
+    # Breaks if every run rebuilds the seed image through the interface, or the build skips
+    # pip, the suite or the seed files (the checkpoint must hold /repo's files).
+    cache = tmp_path / "seed.json"
+    box = ScriptedSandbox()
+
+    image = asyncio.run(sandbox.seed_image_on(box, cache))
+
+    assert asyncio.run(box.has_image(image))
+    assert "/repo/app/api.py" in box.files_of(image)
+    assert [c[1] for c in box.commands] == [sandbox._PIP_CMD, sandbox._SUITE_CMD]
+    assert all(c[0] == "session" and c[2] == "/repo" for c in box.commands)
+    assert box.sessions[0].network is True and box.sessions[0].closed
+    saved = json.loads(cache.read_text())
+    assert saved["sandbox"] == "fake" and saved["uuid"] == image
+
+    assert asyncio.run(sandbox.seed_image_on(box, cache)) == image
+    assert len(box.commands) == 2 and len(box.sessions) == 1
+
+
+def test_seed_image_on_cache_key_includes_the_sandbox_name(tmp_path):
+    # Breaks if an image id made by one backend is handed to another that never made it
+    # (a Docker id means nothing to Contree).
+    cache = tmp_path / "seed.json"
+    first = ScriptedSandbox(name="docker")
+    other = ScriptedSandbox(name="contree")
+
+    asyncio.run(sandbox.seed_image_on(first, cache))
+    image = asyncio.run(sandbox.seed_image_on(other, cache))
+
+    assert len(other.sessions) == 1  # rebuilt, not reused
+    assert json.loads(cache.read_text())["sandbox"] == "contree"
+    assert image in other._images
+
+
+def test_seed_image_on_rebuilds_when_the_sandbox_no_longer_has_the_image(tmp_path):
+    # Breaks if a cached id the backend has lost (pruned, other machine) is trusted.
+    cache = tmp_path / "seed.json"
+    cache.write_text(
+        json.dumps(
+            {
+                "seed_sha": sandbox.seed_sha(),
+                "base_image": sandbox.BASE_IMAGE,
+                "sandbox": "fake",
+                "uuid": "sha256:gone",
+            }
+        )
+    )
+    box = ScriptedSandbox()
+
+    image = asyncio.run(sandbox.seed_image_on(box, cache))
+
+    assert image != "sha256:gone" and len(box.sessions) == 1
+    assert json.loads(cache.read_text())["uuid"] == image
+
+
+def test_seed_image_on_ignores_a_cache_from_the_old_client_path(tmp_path):
+    # Breaks if a cache file written by the Contree-shaped code (no sandbox key) is trusted.
+    cache = tmp_path / "seed.json"
+    write_cache(cache, FINAL_UUID)
+    box = ScriptedSandbox()
+
+    asyncio.run(sandbox.seed_image_on(box, cache))
+
+    assert len(box.sessions) == 1
+
+
+def test_build_seed_image_on_raises_with_the_output_tail_when_pip_fails():
+    # Breaks if a failed install builds an image anyway, or the suite runs after it.
+    box = ScriptedSandbox({"pip install": out(1, "x" * 5000 + "no such package")})
+
+    with pytest.raises(RuntimeError, match=r"pip install failed with exit code 1") as err:
+        asyncio.run(sandbox.build_seed_image_on(box))
+
+    assert str(err.value).endswith("no such package")
+    assert len(str(err.value)) < 2200
+    assert [c[1] for c in box.commands] == [sandbox._PIP_CMD]
+    assert box.sessions[0].closed
+
+
+def test_task_success_on_runs_suite_then_check_with_the_check_attached():
+    # Breaks if the check is written into the image instead of passed as run_on files=, or the
+    # suite is skipped.
+    box = ScriptedSandbox()
+
+    ok, tail = asyncio.run(sandbox.task_success_on(box, "img-1", "check_t1.py", b"print(1)\n"))
+
+    assert (ok, tail) == (True, "")
+    assert [(c[0], c[1], c[2], c[3], c[4]) for c in box.commands] == [
+        ("run_on", sandbox._SUITE_CMD, "/repo", None, sandbox.SUITE_TIMEOUT_S),
+        (
+            "run_on",
+            "python /nemogate/check_t1.py",
+            "/repo",
+            {"/nemogate/check_t1.py": b"print(1)\n"},
+            sandbox.CHECK_TIMEOUT_S,
+        ),
+    ]
+
+
+def test_task_success_on_skips_the_suite_when_asked():
+    # Breaks if an app without a repo suite is judged by a suite that cannot run.
+    box = ScriptedSandbox()
+    asyncio.run(sandbox.task_success_on(box, "img-1", "check_t1.py", b"x", suite=False))
+    assert [c[1] for c in box.commands] == ["python /nemogate/check_t1.py"]
+
+
+def test_task_success_on_returns_the_failing_tail_and_skips_the_check_after_a_failed_suite():
+    # Breaks if a red suite still runs the check, or the reason is lost or unbounded.
+    box = ScriptedSandbox({"pytest": out(1, "a" * 5000 + "FAILED", "tail-err")})
+
+    ok, tail = asyncio.run(sandbox.task_success_on(box, "img-1", "check_t1.py", b"x"))
+
+    assert ok is False and tail.endswith("FAILEDtail-err") and len(tail) == 2000
+    assert len(box.commands) == 1
+
+
+def test_task_success_on_returns_the_timeout_notice_on_command_timed_out():
+    # Breaks if a hung check crashes scoring instead of failing the task.
+    box = ScriptedSandbox({"check_t1.py": CommandTimedOutError("slow")})
+
+    ok, tail = asyncio.run(sandbox.task_success_on(box, "img-1", "check_t1.py", b"x"))
+
+    assert (ok, tail) == (False, "`python /nemogate/check_t1.py` timed out after 300 s")
+
+
+@pytest.mark.parametrize("name", ["../check.py", "a/b.py", "check.txt"])
+def test_task_success_on_rejects_a_check_name_that_is_not_a_bare_python_file(name):
+    # Breaks if a task file can make the sandbox run a path outside /nemogate.
+    with pytest.raises(ValueError, match="check_name"):
+        asyncio.run(sandbox.task_success_on(ScriptedSandbox(), "img-1", name, b"x"))

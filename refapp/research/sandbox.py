@@ -10,6 +10,7 @@ import hashlib
 from pathlib import Path
 
 from nemogate.common.spend import spend_log_path
+from nemogate.proof.sandbox import Sandbox
 from refapp import sandbox as coding
 
 REPO = coding.REPO
@@ -52,3 +53,30 @@ async def research_image(client, cache: Path | None = None) -> str:
 async def task_success(session, check_name: str, check_bytes: bytes) -> tuple[bool, str]:
     """True when the check exits 0 in the session's current image (see `coding.task_success`)."""
     return await coding.task_success(session, check_name, check_bytes, suite=False)
+
+
+# --- the same helpers on the Sandbox interface (additive until the runner moves over) ---
+
+
+async def build_image_on(sandbox: Sandbox) -> str:
+    """Make the workspace image on `sandbox`: the base image plus the files under /repo."""
+    base = await sandbox.image_from(BASE_IMAGE)
+    session = await sandbox.session(base)
+    try:
+        await session.write_files({f"{REPO}/{rel}": data for rel, data in FILES.items()})
+        return await session.acheckpoint()
+    finally:
+        await session.aclose()
+
+
+async def research_image_on(sandbox: Sandbox, cache: Path | None = None) -> str:
+    """The research image's id on `sandbox`: cached per sandbox name, else rebuilt."""
+    cache = default_cache() if cache is None else Path(cache)
+    return await coding.cached_image_on(sandbox, cache, image_sha(), build_image_on)
+
+
+async def task_success_on(
+    sandbox: Sandbox, image: str, check_name: str, check_bytes: bytes
+) -> tuple[bool, str]:
+    """True when the check exits 0 on `image` (see `coding.task_success_on`)."""
+    return await coding.task_success_on(sandbox, image, check_name, check_bytes, suite=False)
