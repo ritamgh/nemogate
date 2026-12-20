@@ -84,20 +84,54 @@ SCRIPT = (
 _MAX_OUTPUT_BYTES = 10 * 1024 * 1024
 
 
-async def snapshot(client, image_uuid: str, root: str, *, timeout: int = 120) -> dict[str, str]:
+def _command(root: str) -> str:
+    return f"python3 -c {shlex.quote(SCRIPT)} {shlex.quote(root)}"
+
+
+def _path_map(stdout: str, label: str) -> dict[str, str]:
+    try:
+        files = json.loads(stdout)
+    except ValueError as exc:
+        raise RuntimeError(f"snapshot of {label} printed invalid JSON: {exc}") from exc
+    if not isinstance(files, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in files.items()
+    ):
+        raise RuntimeError(f"snapshot of {label} printed JSON that is not a path map")
+    return files
+
+
+async def snapshot(target, image: str, root: str, *, timeout: int = 120) -> dict[str, str]:
     """Map every file under `root` in the image to "sha256:<hex>", symlinks to "symlink:<target>".
 
-    A blank file (empty or whitespace-only, see BLANK_LIMIT) gets BLANK_MARK after its hash.
-
-    One disposable command on a plain image, so the image is untouched (FACTS §3).
+    `target` is a `Sandbox` (its `run_on` runs the script) or, until the runner moves to the
+    seam, a Contree client. A blank file (empty or whitespace-only, see BLANK_LIMIT) gets
+    BLANK_MARK after its hash. One disposable command, so the image is untouched.
     """
+    if hasattr(target, "run_on"):
+        return await _snapshot_sandbox(target, image, root, timeout)
+    return await _snapshot_client(target, image, root, timeout=timeout)
+
+
+async def _snapshot_sandbox(sandbox, image: str, root: str, timeout: int) -> dict[str, str]:
+    label = f"{image}:{root}"
+    done = await sandbox.run_on(image, _command(root), timeout=timeout)
+    if done.exit_code != 0:
+        raise RuntimeError(
+            f"snapshot of {label} failed with exit code {done.exit_code}: {done.stderr[-500:]}"
+        )
+    if done.truncated:
+        raise RuntimeError(f"snapshot of {label} output was truncated")
+    return _path_map(done.stdout, label)
+
+
+async def _snapshot_client(client, image_uuid: str, root: str, *, timeout: int) -> dict[str, str]:
     image = await client.images.use(UUID(image_uuid))
     # `run` keywords: contree_sdk/sdk/objects/image_like/_base.py:126-143 (shell, timeout,
     # disposable, truncate_output_at). Awaiting it returns an image in state SUCCEEDED with
     # `.exit_code` (:416), `.stdout`/`.stderr` (:406-413, str) and `.result.truncated`
     # (contree_sdk/sdk/objects/image_like/result.py:21-26).
     done = await image.run(
-        shell=f"python3 -c {shlex.quote(SCRIPT)} {shlex.quote(root)}",
+        shell=_command(root),
         disposable=True,
         timeout=timeout,
         truncate_output_at=_MAX_OUTPUT_BYTES,
@@ -109,15 +143,7 @@ async def snapshot(client, image_uuid: str, root: str, *, timeout: int = 120) ->
         )
     if done.result.truncated:
         raise RuntimeError(f"snapshot of {image_uuid}:{root} output was truncated")
-    try:
-        files = json.loads(done.stdout)
-    except ValueError as exc:
-        raise RuntimeError(f"snapshot of {image_uuid}:{root} printed invalid JSON: {exc}") from exc
-    if not isinstance(files, dict) or not all(
-        isinstance(k, str) and isinstance(v, str) for k, v in files.items()
-    ):
-        raise RuntimeError(f"snapshot of {image_uuid}:{root} printed JSON that is not a path map")
-    return files
+    return _path_map(done.stdout, f"{image_uuid}:{root}")
 
 
 def _is_blank(value: str) -> bool:
