@@ -85,7 +85,7 @@ SUBAGENT_STEP_LIMIT = 240
 
 def _default_client() -> Any:
     # imported here so tests never need the SDK client
-    Contree = import_extra("contree_sdk").Contree
+    Contree = import_extra("contree_sdk", "contree").Contree
 
     # contree-sdk resolves its credentials when `Contree()` is built and sends an unset
     # variable's name as the credential (FACTS §3, §9), so load `.env` and check first.
@@ -172,7 +172,7 @@ class Runner:
 
     def _default_backend(self, session: Any) -> Any:
         # Imported here so tests never need the SDK.
-        from nemogate.proof.sandbox import ShieldedContreeSandbox
+        from nemogate.adapters.contree.agent_backend import ShieldedContreeSandbox
 
         return ShieldedContreeSandbox(session, cwd=self.app.repo_root)
 

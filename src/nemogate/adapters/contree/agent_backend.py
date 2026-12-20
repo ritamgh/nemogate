@@ -6,7 +6,7 @@ from deepagents.backends.protocol import ExecuteResponse
 
 from nemogate.proof import import_extra
 
-ContreeSandbox = import_extra("contree_sdk.langchain.sandbox").ContreeSandbox
+ContreeSandbox = import_extra("contree_sdk.langchain.sandbox", "contree").ContreeSandbox
 
 
 def _retrieve(task: asyncio.Future) -> None:

@@ -28,8 +28,10 @@ nebius = [
     "langchain-openai>=1.7.0",
     "openai>=3.27.0",
 ]
-proof = [
+contree = [
     "contree-sdk==0.3.6",
+]
+proof = [
     "langgraph-checkpoint-sqlite>=3.1.1",
 ]
 repair = []
@@ -43,7 +45,7 @@ pythonpath = ["src", "."]
 
 [dependency-groups]
 dev = [
-    "nemogate[nebius,proof,repair]",
+    "nemogate[nebius,proof,repair,contree]",
     "pytest>=9.1.1",
     "ruff>=0.16.10",
     "tavily-python>=0.8.5",

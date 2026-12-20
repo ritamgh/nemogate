@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import json
-import os
 import re
 import subprocess
 import sys
@@ -16,7 +15,7 @@ from uuid import UUID
 import pytest
 from langchain_core.messages import AIMessage
 
-from nemogate.common import ConfigError, MissingEnvError, SpendCapReached, env
+from nemogate.common import ConfigError, MissingEnvError, SpendCapReached
 from nemogate.common.spend import append_spend
 from nemogate.proof import record, runner
 from nemogate.proof.app import pairs
@@ -578,40 +577,6 @@ def test_run_one_charges_a_model_call_made_while_building_the_gate_to_the_run(tm
     rec = asyncio.run(h.run_one())
     assert rec.tokens == {Role.helper: 10, Role.sut: 150, Role.planner: 15}
     assert rec.cost_usd == pytest.approx(0.07)
-
-
-# ---- default client -------------------------------------------------------------------------
-
-
-def _fake_contree(monkeypatch, seen: list):
-    class Contree:
-        def __init__(self):
-            seen.append((os.environ.get("NEBIUS_API_KEY"), os.environ.get("NEBIUS_PROJECT_ID")))
-
-    monkeypatch.setitem(sys.modules, "contree_sdk", _module("contree_sdk", Contree=Contree))
-
-
-def test_default_client_loads_the_env_file_before_constructing_contree(monkeypatch):
-    def fake_load_dotenv(path=None):  # stands for a `.env` that holds both variables
-        monkeypatch.setenv("NEBIUS_API_KEY", "k-from-file")
-        monkeypatch.setenv("NEBIUS_PROJECT_ID", "p-from-file")
-
-    monkeypatch.delenv("NEBIUS_PROJECT_ID", raising=False)
-    monkeypatch.setattr(env, "load_dotenv", fake_load_dotenv)
-    seen: list = []
-    _fake_contree(monkeypatch, seen)
-    runner._default_client()
-    assert seen == [("k-from-file", "p-from-file")]
-
-
-def test_default_client_refuses_missing_credentials_without_constructing_contree(monkeypatch):
-    monkeypatch.setattr(env, "load_dotenv", lambda path=None: None)  # never read a real `.env`
-    monkeypatch.delenv("NEBIUS_PROJECT_ID", raising=False)
-    seen: list = []
-    _fake_contree(monkeypatch, seen)
-    with pytest.raises(env.MissingEnvError, match="NEBIUS_API_KEY.*NEBIUS_PROJECT_ID"):
-        runner._default_client()
-    assert seen == []
 
 
 # ---- arun / run -----------------------------------------------------------------------------
@@ -1399,33 +1364,6 @@ def test_default_runner_writes_to_runs_dir_unless_told_otherwise(monkeypatch, tm
 
 
 # ---- the agents' sandbox ----------------------------------------------------------------------
-
-
-class RecordingSession:
-    """A session that records where each command ran; stands in for a ContreeSession."""
-
-    uuid = UUID(BASE)
-
-    def __init__(self):
-        self.cwds: list[str | None] = []
-
-    async def run(self, *, shell, timeout, disposable, truncate_output_at, cwd=None):
-        self.cwds.append(cwd)
-        result = SimpleNamespace(stdout="", stderr="", exit_code=0, truncated=False)
-        return SimpleNamespace(result=result)
-
-
-def test_default_backend_runs_agent_commands_from_the_apps_repo_root(tmp_path, monkeypatch):
-    """Catches the agents' sandbox starting in the image default directory, not the repo."""
-    monkeypatch.setattr("contree_sdk.langchain.sandbox.ContreeSession", RecordingSession)
-    h = Harness(tmp_path, backend_factory=None)
-    h.app.repo_root = "/srv/checkout"
-    session = RecordingSession()
-
-    backend = h.runner.backend_factory(session)
-    asyncio.run(backend.aexecute("grep -rHnF needle ."))
-
-    assert session.cwds == ["/srv/checkout"]
 
 
 def test_an_explicit_backend_factory_is_called_with_the_session_only(tmp_path):

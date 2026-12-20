@@ -1,11 +1,13 @@
 import asyncio
 import gc
+import importlib
+import sys
 from asyncio import Lock
 from types import SimpleNamespace
 
 import pytest
 
-from nemogate.proof.sandbox import ShieldedContreeSandbox
+from nemogate.adapters.contree.agent_backend import ShieldedContreeSandbox
 
 
 class FakeSession:
@@ -113,3 +115,13 @@ def test_the_constructor_keeps_the_directory_and_defaults_to_none(monkeypatch):
         return session
 
     assert asyncio.run(scenario()).cwds == ["/work/tree", None]
+
+
+def test_the_module_asks_for_the_contree_extra_when_the_sdk_is_missing(monkeypatch):
+    # Breaks if agent_backend imports the SDK directly, or its hint names the wrong extra: a
+    # core install would show a bare "No module named 'contree_sdk'" or tell the user to install
+    # `proof`, which no longer brings the SDK.
+    monkeypatch.delitem(sys.modules, "nemogate.adapters.contree.agent_backend", raising=False)
+    monkeypatch.setitem(sys.modules, "contree_sdk.langchain.sandbox", None)
+    with pytest.raises(ImportError, match=r"pip install nemogate\[contree\]"):
+        importlib.import_module("nemogate.adapters.contree.agent_backend")
