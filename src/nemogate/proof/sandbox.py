@@ -3,8 +3,9 @@
 A `Sandbox` turns an OCI reference into an image, opens `Session`s on an image, and runs one
 disposable command on an image. A `Session` is one writable filesystem: it runs commands, takes
 files, hands out an immutable image id of its state (`checkpoint`) and gives the agent its
-deepagents backend. Backends (Docker, Contree, the test fake) register a factory under a name;
-the config's `sandbox` picks the name. The core names no vendor.
+deepagents backend. Backends (the built-in Docker one, installed adapters, the test fake)
+register a factory under a name; the config's `sandbox` picks the name. The proof code names no
+vendor.
 
 Semantics every backend keeps (the contract suite in `proof/tests/sandbox_contract.py` checks them):
 a checkpoint id never changes content; two sessions from one image share nothing writable; a
@@ -21,8 +22,8 @@ from deepagents.backends.protocol import SandboxBackendProtocol
 
 from nemogate.common.providers import install_hint
 
-MAX_OUTPUT = 10 * 1024 * 1024  # bytes of command output kept, as in the Contree code before
-DEFAULT_TIMEOUT_S = 1000  # seconds; the Contree operation timeout (FACTS 3), Docker uses it too
+MAX_OUTPUT = 10 * 1024 * 1024  # bytes of command output kept, as in the first backend
+DEFAULT_TIMEOUT_S = 1000  # seconds; the first backend's operation timeout (FACTS 3)
 ENTRY_POINT_GROUP = "nemogate.sandboxes"
 
 
@@ -62,9 +63,9 @@ class Isolation:
     forks_share_nothing_writable: bool  # must be True: a session never changes an image or another
     captures: str  # what a checkpoint holds, e.g. "root filesystem except volumes"
     processes_survive_commands: bool  # False for both real backends: no state outside the files
-    network_default: bool  # Contree True (cannot be turned off), Docker False
+    network_default: bool  # True when the backend cannot turn it off (FACTS 3), Docker False
     images_are_local: bool  # True: image ids are valid only on this daemon or machine
-    timeout_kills_session: bool  # Contree True (FACTS 3), Docker False
+    timeout_kills_session: bool  # True when a timeout ends the session (FACTS 3), Docker False
 
 
 class Session(Protocol):
@@ -184,8 +185,9 @@ async def shielded[T](lock: asyncio.Lock, coro: Awaitable[T]) -> T:
 
     deepagents wraps some tools (grep, glob) in `asyncio.wait_for`. When it fires, the
     cancellation would land inside the backend's command and leave the session non-terminal;
-    the next command then fails (FACTS 9, Contree). Here the command finishes and keeps holding
-    the lock, so the next command waits for it. The caller still sees the cancellation.
+    the next command then fails (FACTS 9, the first backend). Here the command finishes and
+    keeps holding the lock, so the next command waits for it. The caller still sees the
+    cancellation.
     """
 
     async def locked() -> T:

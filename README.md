@@ -20,7 +20,8 @@ The guard is a Deep Agents middleware that reads your rules from a YAML file. Be
 | --- | --- | --- |
 | `pip install .` (core) | Deep Agents, LangChain, LangGraph, pydantic, PyYAML, httpx | The guard, the rules file, the oracle, the stub model. The quickstart below runs on this alone |
 | `pip install ".[nebius]"` | `openai`, `langchain-openai`, and the `token_factory` model provider (`src/nemogate/adapters/token_factory/`) | Live runs against Nebius Token Factory |
-| `pip install ".[proof]"` | The sandbox SDK and the checkpoint store | The forked-run proof |
+| `pip install ".[proof]"` | The checkpoint store (`langgraph-checkpoint-sqlite`). The default sandbox is Docker, driven through the `docker` command: no Python package, but Docker must be installed and running | The forked-run proof |
+| `pip install ".[contree]"` | The Nebius Sandboxes (Contree) SDK and the `contree` sandbox adapter (`src/nemogate/adapters/contree/`), selected with `sandbox: contree` in `config.yaml`; add it next to `proof` | Forked runs on Nebius Sandboxes instead of Docker |
 | `pip install ".[repair]"` | Nothing today: `repair` has no extra dependencies, and the extra exists so the install line stays stable | The repair agent |
 
 **Model providers.** `get_model(role)` is the only place a model is built. Offline it returns the stub. With `NEMOGATE_LIVE=1` it reads `provider` in `config.yaml` and builds the model with the factory registered under that name; the settings for it sit under `providers.<name>`. `stub` is built in, and an adapter package adds its own through the `nemogate.providers` entry-point group. To use another provider, change `provider` and `providers`; no code changes.
@@ -208,7 +209,7 @@ Every model call goes through **Nebius Token Factory** (`https://api.tokenfactor
 | `helper` | `nvidia/Nemotron-3_5-Lightning` | Mutations at handoffs (`drop`, `hedge`, `compress`; only `drop` was run live), rule extraction, compilation into checks |
 | `planner` | `nvidia/Nemotron-3-Ultra-550b-a55b` | Repair planning |
 
-Each run's file edits and shell commands (the system under test's tools, and every forked arm's) run in a fresh **Nebius Sandbox** (Contree) session from the same seed image, and a filesystem diff of the final image shows what the agents changed. The agent loop and the model calls run on the host, as do unit tests, helper-model work (rule extraction, mutation, picking where to fork), scoring and the report, and scoring is deterministic, so it can be re-checked offline from the saved trace and diff. `src/nemogate/common/llm.py` is the only place a model client is built. It keeps a running spend total, refuses calls past the cap, and stamps a hash of the serving settings onto every trace line.
+Each run's file edits and shell commands (the system under test's tools, and every forked arm's) run in a fresh sandbox session from the same seed image (`sandbox:` in `config.yaml`: Docker by default; **Nebius Sandboxes** with the `contree` extra, which is what the published runs used), and a filesystem diff of the final image shows what the agents changed. The agent loop and the model calls run on the host, as do unit tests, helper-model work (rule extraction, mutation, picking where to fork), scoring and the report, and scoring is deterministic, so it can be re-checked offline from the saved trace and diff. `src/nemogate/common/llm.py` is the only place a model client is built. It keeps a running spend total, refuses calls past the cap, and stamps a hash of the serving settings onto every trace line.
 
 **Where Token Factory and Sandboxes sped us up.** One OpenAI-compatible endpoint serves all three Nemotron sizes under one key, so each job gets the cheapest model that can do it and changing a model is a config change (`get_model(role)`). `GET /v1/models` lists each model's price and rate limits, which the budget check reads. At $0.06 to $3.00 per million tokens a T6 run (the costliest task) cost about $0.12 to $0.19 and the other tasks about $0.01 to $0.07 per run, so a study of several hundred live runs, many of them forks re-run from the same point under up to four conditions, cost about $38 of the $60 credit on one account (the console balance read $22.20 on Oct 28). Sandboxes make the re-running cheap: a fork is a new session on a snapshot, 1.3 s at the median. What was hard on these platforms, with evidence, is in [`docs/submission/FEEDBACK.md`](docs/submission/FEEDBACK.md).
 
@@ -269,7 +270,7 @@ The core packages are under `src/nemogate/`. The other top-level folders are `re
 | --- | --- |
 | `src/nemogate/schemas/` | The shared formats: ledger, trace events, run config and record, app config |
 | `src/nemogate/common/` | `get_model(role)`, the model provider registry, the spend log and cap, `.env` loading |
-| `src/nemogate/adapters/` | Vendor code, one folder per provider (`token_factory`, the `nebius` extra). The core never imports it |
+| `src/nemogate/adapters/` | Vendor code, one folder per provider (`token_factory`, the `nebius` extra; `contree`, the `contree` extra). The core never imports it |
 | `src/nemogate/ledger/`, `oracle/`, `gate/` | The rules, the deterministic checks, the middleware |
 | `src/nemogate/proof/` | The runner, the filesystem diff, the budget check |
 | `src/nemogate/repair/` | The repair agent: the closed fix menu, the patch writer, accept or reject |

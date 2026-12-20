@@ -2,7 +2,9 @@
 # SC-002 and SC-004: build the wheel, install it in fresh venvs, run the README quickstart, time it.
 # Leg 1 is a core-only install (no extras): the quickstart must run and no vendor package may be
 # installed or imported. Leg 2 adds the `nebius` extra: the Token Factory adapter's packages
-# import and its provider is registered. Needs uv and, for uv, the network to fetch the pinned
+# import and its provider is registered. Leg 3 adds the `proof` extra: the proof engine imports,
+# the built-in `docker` sandbox is registered and no sandbox SDK is imported. Leg 4 adds the
+# `contree` extra: the `contree` sandbox is registered next to `docker`. Needs uv and, for uv, the network to fetch the pinned
 # dependencies (an offline run works when uv's cache already holds them: `UV_OFFLINE=1`).
 # No model call, no key.
 set -euo pipefail
@@ -15,7 +17,7 @@ trap 'rm -rf "${TMP:?}"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-# Vendor SDK packages by import name (the sandbox SDK imports as contree_sdk; check both names).
+# Vendor SDK packages by import name (the contree sandbox SDK imports as contree_sdk; check both names).
 VENDOR_MODULES="openai langchain_openai contree contree_sdk tavily"
 
 echo "build the wheel"
@@ -86,6 +88,47 @@ for module in contree contree_sdk; do
 done
 echo "ok: the nebius extra does not bring the sandbox SDK"
 run_quickstart "$PYN" nebius
+
+echo "leg 3: install with the proof extra"
+uv venv --quiet "$TMP/venv-proof"
+PYP="$TMP/venv-proof/bin/python"
+uv pip install --quiet --python "$PYP" "nemogate[proof] @ file://$WHEEL"
+(cd "$TMP" && "$PYP" -I -c "
+import sys
+import nemogate.proof.runner
+from nemogate.proof.sandbox import get_sandbox, registered_sandboxes
+assert 'docker' in registered_sandboxes(), registered_sandboxes()
+assert callable(get_sandbox('docker'))
+# the wheel lists the contree entry point, but building that sandbox without its extra names the extra
+try:
+    get_sandbox('contree')({})
+except Exception as exc:
+    assert 'nemogate[contree]' in str(exc), str(exc)
+else:
+    raise AssertionError('contree built without its extra')
+loaded = sorted({m.split('.')[0] for m in sys.modules} & set('$VENDOR_MODULES'.split()))
+assert not loaded, 'vendor packages imported: %s' % loaded
+print('ok: proof extra; sandboxes', registered_sandboxes())
+") || fail "the proof extra did not give a working docker sandbox, or imported a vendor SDK"
+for module in contree contree_sdk; do
+    if (cd "$TMP" && "$PYP" -I -c "import $module") 2>/dev/null; then
+        fail "the proof extra must not bring the sandbox SDK (import $module worked)"
+    fi
+done
+echo "ok: the proof extra does not bring the sandbox SDK"
+
+echo "leg 4: install with the contree extra"
+uv venv --quiet "$TMP/venv-contree"
+PYC="$TMP/venv-contree/bin/python"
+uv pip install --quiet --python "$PYC" "nemogate[proof,contree] @ file://$WHEEL"
+(cd "$TMP" && "$PYC" -I -c "
+import contree_sdk
+from nemogate.proof.sandbox import get_sandbox, registered_sandboxes
+assert 'contree' in registered_sandboxes(), registered_sandboxes()
+assert 'docker' in registered_sandboxes(), registered_sandboxes()
+assert callable(get_sandbox('contree'))
+print('ok: contree extra; sandboxes', registered_sandboxes())
+") || fail "the contree extra did not register a working contree sandbox"
 
 ELAPSED=$((SECONDS - START))
 echo "elapsed: ${ELAPSED}s (limit ${LIMIT}s)"

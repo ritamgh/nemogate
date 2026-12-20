@@ -692,9 +692,9 @@ LABEL_OWNER = "nemogate.owner"  # `<host>:<pid>` of the process that made the co
 LABEL_SWEEP = "nemogate.sweep"
 DEFAULT_OLDER_THAN_S = 24 * 3600.0
 # Where a run folder keeps an image id: boundaries.json (base, pre and post), record.json
-# (final; the legacy key of records written before the rename), fork.json (a source's crossing).
+# (final), fork.json (a source's crossing).
 _RECORD_FILES = ("boundaries.json", "record.json", "fork.json")
-_IMAGE_KEYS = frozenset({"base_image", "pre_image", "post_image", "final_image", "contree_image"})
+_IMAGE_KEYS = frozenset({"base_image", "pre_image", "post_image", "final_image"})
 _AGE = re.compile(r"(\d+(?:\.\d+)?)([smhd]?)")
 
 

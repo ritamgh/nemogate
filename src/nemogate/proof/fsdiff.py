@@ -1,4 +1,4 @@
-"""Snapshot the repo inside a Contree image and diff two snapshots (proof/README.md, fsdiff.py)."""
+"""Snapshot the repo inside a sandbox image and diff two snapshots (proof/README.md, fsdiff.py)."""
 
 import json
 import shlex

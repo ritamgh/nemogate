@@ -427,7 +427,7 @@ def test_run_one_starts_the_session_from_the_base_image_and_diffs_base_against_f
 
 def test_run_one_records_which_sandbox_made_the_images(tmp_path):
     """Catches a recording that does not name its sandbox: a fork on another backend would then
-    hand it image ids it cannot read (and an old file without the name reads as contree)."""
+    hand it image ids it cannot read (and an old file without the name reads as unnamed)."""
     h = Harness(tmp_path)
     asyncio.run(h.run_one())
     recording = json.loads((h.run_dir() / "boundaries.json").read_text())

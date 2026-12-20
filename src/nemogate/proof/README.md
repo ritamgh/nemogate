@@ -27,6 +27,8 @@ src/nemogate/proof/
   runner.py     Runner (one run, many runs, forks) and run(), the cross-owner function
   sandbox.py    the Sandbox / Session interface, the registry (`get_sandbox`) and `shielded`, the
                 cancel-safety pattern every backend's agent backend uses
+  docker.py     the built-in `docker` sandbox (docker CLI through asyncio subprocess, no SDK) and
+                `gc`; `python -m nemogate.proof.docker gc`
   budget.py     N per arm from a bucket and a cost per run; `python -m nemogate.proof.budget`
   carriage.py   did the target rule survive the planner's handoff; compaction evidence
   stats.py      Wilson and Newcombe intervals, pooling of finished runs, results.json; `python -m nemogate.proof.stats`
@@ -112,8 +114,9 @@ class Crossing(BaseModel):   # STRICT; one `task` call: its delegation and its r
     post_image: str | None       # checkpoint of the session when the reply crossed; None if it never did
 class Recording(BaseModel):  # STRICT; run_dir/boundaries.json
     base_image: str          # the image the app's run started from (a fork keeps its source's)
-    sandbox: str = "contree"  # name of the sandbox that made every image id here (the runs so far ran on
-                             # Contree, so a boundaries.json without the key reads as contree)
+    sandbox: str | None = None  # name of the sandbox that made every image id here; None in a file
+                                # written before sandboxes were named (a fork then goes only to a
+                                # sandbox that sets `reads_unnamed_recordings`, the Contree adapter)
     thread_id: str           # the checkpoint thread (a fork keeps its source's)
     crossings: tuple[Crossing, ...]   # in delegation order
 class ForkOrigin(BaseModel): # STRICT; run_dir/fork.json of a fork
@@ -155,7 +158,7 @@ def copy_checkpoints(src: Path, dst: Path) -> None
 class Runner:
     def __init__(self, *, app: App, evaluate: EvaluateFn, make_middleware: MakeMiddlewareFn,
                  ledger: Ledger, config: AppConfig, runs_dir: Path,
-                 sandbox_factory=<registered "contree" until the config names one>,  # () -> Sandbox
+                 sandbox_factory=<the backend `config.sandbox` names; "docker">,  # () -> Sandbox
                  backend_factory=None,  # None: session.agent_backend(cwd=app.repo_root)
                  ledger_hash_fn=record.ledger_hash, recursion_limit: int = 60,
                  subagent_step_limit: int = SUBAGENT_STEP_LIMIT,  # 240 supersteps per agent graph
@@ -347,7 +350,8 @@ same in every arm, and what they did is the source's (inherited, below), not the
    events (steps 0..n-1) up to the gate's `boundary_out` for the cut crossing's delegation (the
    k-th at that delegation for the k-th crossing of the boundary: the prefix, below); the
    source's `boundaries.json` names another sandbox than this runner's (its image ids mean
-   nothing here); this runner's sandbox no longer has the base image or the image at a crossing
+   nothing here; a file that names none is accepted only by a sandbox that reads unnamed
+   recordings); this runner's sandbox no longer has the base image or the image at a crossing
    the fork could resume before (made on another machine, or removed). The last two are checked
    after the fields above and before the cut search, so they cost no helper call. A missing `record.json`, `carriage.json`, `boundaries.json` or
    `trace.jsonl` raises FileNotFoundError naming it.
@@ -511,7 +515,7 @@ def mean_cost(records: Iterable[RunRecord]) -> float     # ValueError on none
 main(): `python -m nemogate.proof.budget --bucket kill_gate --arms natural mutated --operators none drop
         --tasks <id> <id> (--cost-per-run X | --from-runs runs/)` prints the plan, one fact per
         line, ending with `N per arm per task: <n>`. Exit 1 when n < 1. spent_usd from
-        common.spend.total_spent(). No model calls, no Contree. Task ids are the default app's
+        common.spend.total_spent(). No model calls, no sandbox. Task ids are the default app's
         (an unknown one exits 2): the cells the runner would refuse for them
         (`runner.default_refusals`, the runner's own check) come first as
         `refused: <task> <arm> <operator>: <reason>` and are left out of the count, so its N is
@@ -975,9 +979,20 @@ delegations to the same agent are not told apart; planner delegations here are s
   clean checkout at `--repo-ref` (exit 2 otherwise), because the fields include `repo_sha`.
 - `python -m nemogate.proof.runner` also takes `--runs-dir DIR` (default `runs/`), built on
   `default_runner(runs_dir=None)`, which `run()` now calls. `run()` itself is unchanged.
-- The default sandbox is the registered `contree` one (`get_sandbox("contree")({})`, until the
-  config names the backend); the adapter loads `.env` and checks `NEBIUS_API_KEY` and
-  `NEBIUS_PROJECT_ID` before building the SDK client (adapters/contree).
+- The sandbox is the backend `config.sandbox` names (`config.yaml`, default `docker`) with its
+  `config.sandboxes.<name>` settings: `get_sandbox(name)(options)`. `docker` is built in (the
+  `docker` CLI must be on PATH and the daemon running, else `SandboxUnavailableError`, which
+  stops a sweep). `contree` is an adapter (`pip install nemogate[contree]`, entry point group
+  `nemogate.sandboxes`, `adapters/contree`): it loads `.env` and checks `NEBIUS_API_KEY` and
+  `NEBIUS_PROJECT_ID` before building the SDK client. An unknown name raises
+  `UnknownSandboxError`, which lists the registered ones.
+- Docker leaves images behind on purpose: a session's checkpoints are committed images, and a
+  fork resumes from one. Each carries the `nemogate.owner` (`host:pid`) and `nemogate.sweep`
+  labels. `python -m nemogate.proof.docker gc [--runs-dir DIR ...] [--older-than 24h]
+  [--dry-run] [--sweep TOKEN]` removes only labelled containers whose owner process is gone and
+  labelled images older than the floor that no `boundaries.json`, `record.json` or `fork.json`
+  under the runs folders names (default `runs/`). It never prunes globally and never touches an
+  unlabelled image. Run it with `--dry-run` first.
 
 ## Defaults
 

@@ -625,6 +625,25 @@ def test_fork_one_refuses_a_source_recorded_on_another_sandbox_before_any_work(t
     assert world.images_path.read_bytes() == images_before
 
 
+def test_fork_one_refuses_an_unnamed_source_unless_the_sandbox_reads_unnamed_recordings(tmp_path):
+    """Catches a recording from before sandboxes were named being forked on any backend (its
+    image ids would be read by one that did not make them), and the opposite: refusing the
+    backend that did, which would strand every old run."""
+    world = World(tmp_path)
+    source = world.record(recorded_app())
+    _edit_recording(world.runs_dir / source.run_id, sandbox=None)
+    with pytest.raises(ValueError, match="ran on the unnamed sandbox and this runner uses fake"):
+        world.fork(fork_app(), source)
+    assert world.run_ids() == [source.run_id]
+
+    FakeSandbox.reads_unnamed_recordings = True
+    try:
+        world.fork(fork_app(), source)
+    finally:
+        del FakeSandbox.reads_unnamed_recordings
+    assert len(world.run_ids()) == 2
+
+
 @pytest.mark.parametrize("which", ["image at the boundary", "base image"])
 def test_fork_one_refuses_when_the_sandbox_no_longer_has_an_image_the_fork_needs(tmp_path, which):
     """Catches a fork that finds out an image is gone only when it starts the session (or

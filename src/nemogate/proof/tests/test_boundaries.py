@@ -204,16 +204,16 @@ def test_a_call_that_raises_keeps_its_image_from_before_and_has_no_reply_image()
     assert (got.post_image, got.post_checkpoint) == (None, None)
 
 
-def test_a_recording_names_its_sandbox_and_an_old_file_without_one_is_contree():
+def test_a_recording_names_its_sandbox_and_an_old_file_without_one_is_unnamed():
     """Catches boundaries.json files written before sandboxes were named failing to load (they
-    were all Contree), and a new recording leaving its sandbox unsaid, which a fork needs in
+    are read as unnamed), and a new recording leaving its sandbox unsaid, which a fork needs in
     order to refuse a runner on another backend."""
     old = {
         "base_image": "img-0",
         "thread_id": "r-1",
         "crossings": [RECORDING.crossings[0].model_dump(mode="json")],
     }
-    assert Recording.model_validate(old).sandbox == "contree"
+    assert Recording.model_validate(old).sandbox is None
     named = Recording(base_image="sha256:a", thread_id="r-2", sandbox="docker", crossings=())
     assert Recording.model_validate_json(named.model_dump_json()).sandbox == "docker"
     assert named.model_dump(mode="json")["sandbox"] == "docker"

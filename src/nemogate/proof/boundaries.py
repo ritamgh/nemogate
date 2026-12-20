@@ -38,7 +38,9 @@ class Recording(BaseModel):
     model_config = STRICT
     base_image: NonEmptyStr  # the image the app's run started from (a fork keeps its source's)
     thread_id: NonEmptyStr  # the checkpoint thread (a fork keeps its source's)
-    sandbox: NonEmptyStr = "contree"  # the backend that made the images; files from before say so
+    # the backend that made the images; None in a file written before sandboxes were named. A fork
+    # then goes only to a sandbox that declares `reads_unnamed_recordings` (the one that made them).
+    sandbox: NonEmptyStr | None = None
     crossings: tuple[Crossing, ...]
 
 

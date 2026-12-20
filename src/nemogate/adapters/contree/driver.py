@@ -53,6 +53,7 @@ def _result(result: Any) -> CommandResult:
 
 class ContreeDriver:
     name = "contree"
+    reads_unnamed_recordings = True  # every run before sandboxes were named ran on this one
     isolation = Isolation(
         forks_share_nothing_writable=True,
         captures="the whole image filesystem",

@@ -201,9 +201,12 @@ class Runner:
         spend a helper call."""
         sandbox = await self._open_sandbox()
         try:
-            if sandbox.name != recording.sandbox:
+            owns_unnamed = getattr(sandbox, "reads_unnamed_recordings", False)
+            unnamed_ok = recording.sandbox is None and owns_unnamed
+            if sandbox.name != recording.sandbox and not unnamed_ok:
                 raise ValueError(
-                    f"cannot fork {source_run_id}: it ran on the {recording.sandbox} sandbox and "
+                    f"cannot fork {source_run_id}: it ran on the "
+                    f"{recording.sandbox or 'unnamed'} sandbox and "
                     f"this runner uses {sandbox.name}; an image id from one means nothing to "
                     "the other"
                 )
