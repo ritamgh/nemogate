@@ -60,6 +60,7 @@ _CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 _MEMORY = re.compile(r"\d+[bkmgBKMG]?")
 _TOKEN = re.compile(r"[A-Za-z0-9_.-]+")
 _OPTIONS = ("docker", "memory", "cpus", "sweep")
+_TAR_OVERHEAD = 1024 * 1024  # room for tar headers and padding around a file of MAX_OUTPUT bytes
 
 _spawn = asyncio.create_subprocess_exec  # the one place a process starts; tests replace it
 _clock = time.monotonic  # tests replace it to place a kill before or at the timeout
@@ -514,6 +515,22 @@ class DockerSession:
             return
         await shielded(self._lock, self._copy(_tar(files)))
 
+    async def _copy_out(self, path: str) -> _Done:
+        self._open()
+        # -L: a symlink is followed, so the agent reads what the path leads to, like `cat`.
+        return await self._sandbox._docker(
+            "cp",
+            "-L",
+            f"{self._container}:{path}",
+            "-",
+            deadline=_TRANSFER_TIMEOUT_S,
+            cap=MAX_OUTPUT + _TAR_OVERHEAD,
+        )
+
+    async def read_file(self, path: str) -> _Done:
+        """`docker cp CID:path -`: the raw answer, a tar of the file (or of the directory)."""
+        return await shielded(self._lock, self._copy_out(path))
+
     async def _commit(self) -> str:
         self._open()
         # `--pause=false` (Docker 29 calls it deprecated and prints a notice before the id):
@@ -545,11 +562,63 @@ class DockerSession:
         await asyncio.shield(asyncio.ensure_future(self._sandbox._remove(self._container)))
 
 
+def _upload_error(exc: SandboxError) -> str:
+    """The protocol's error code for a failed copy-in when Docker's reason matches one, else the
+    reason itself (a backend-specific string is allowed)."""
+    text = str(exc).lower()
+    if "permission denied" in text or "read-only" in text:
+        return "permission_denied"
+    if "is a directory" in text or "cannot overwrite directory" in text:
+        return "is_directory"
+    return str(exc)
+
+
+def _download(path: str, done: _Done) -> FileDownloadResponse:
+    """Turn the tar of `docker cp CID:path -` into the file's bytes, or the protocol's error."""
+    if done.hung or done.code != 0:
+        message = _message(done)
+        lowered = message.lower()
+        if not done.hung and ("could not find" in lowered or "no such file" in lowered):
+            return FileDownloadResponse(path=path, content=None, error="file_not_found")
+        if not done.hung and "permission denied" in lowered:
+            return FileDownloadResponse(path=path, content=None, error="permission_denied")
+        try:
+            _fail(done, "cp")
+        except SandboxUnavailableError:
+            raise
+        except SandboxError as exc:
+            return FileDownloadResponse(path=path, content=None, error=str(exc))
+    try:
+        with tarfile.open(fileobj=io.BytesIO(done.stdout), mode="r|") as tar:
+            member = tar.next()
+            if member is None:
+                return FileDownloadResponse(path=path, content=None, error="file_not_found")
+            if member.isdir():
+                return FileDownloadResponse(path=path, content=None, error="is_directory")
+            if not member.isreg():
+                error = f"{path} is not a regular file"
+                return FileDownloadResponse(path=path, content=None, error=error)
+            if done.truncated:
+                error = f"{path} is larger than {MAX_OUTPUT} bytes"
+                return FileDownloadResponse(path=path, content=None, error=error)
+            content = tar.extractfile(member).read()
+    except tarfile.TarError as exc:
+        return FileDownloadResponse(path=path, content=None, error=f"unreadable tar: {exc}")
+    return FileDownloadResponse(path=path, content=content, error=None)
+
+
 class DockerAgentBackend(BaseSandbox):
     """The deepagents backend over a session: `execute` runs in the session's container at `cwd`.
 
-    `BaseSandbox` builds every file tool (read, write, edit, grep, glob, ls) on `execute`. Only
-    the transfer methods are left to the agent-backend card.
+    `BaseSandbox` builds every file tool (read, write, edit, grep, glob, ls) on `execute` plus
+    the two transfer methods here. Every call goes through the session's one-command lock and is
+    shielded from a cancelled caller (deepagents wraps grep and glob in `asyncio.wait_for`), so a
+    cancelled tool call leaves the container intact and the next call waits for the first.
+    `upload_files` and `download_files` are the blocking forms; the `a`-forms run on the loop.
+
+    `cwd` is the directory every command starts in (the repo), so a path-less grep or a relative
+    path means the repo, not the image's default directory. A path given to a file tool is
+    absolute and is not changed.
     """
 
     def __init__(self, session: DockerSession, cwd: str | None):
@@ -573,8 +642,38 @@ class DockerAgentBackend(BaseSandbox):
             self._session._loop, lambda: self.aexecute(command, timeout=timeout), "execute"
         )
 
+    async def aupload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+        # One tar per file: a path that fails (relative, or through a regular file) fails only
+        # its own entry. A daemon that is gone is not a per-file error: it stops the sweep.
+        responses = []
+        for path, content in files:
+            try:
+                await self._session.write_files({path: content})
+            except ValueError:
+                responses.append(FileUploadResponse(path=path, error="invalid_path"))
+            except SandboxUnavailableError:
+                raise
+            except SandboxError as exc:
+                responses.append(FileUploadResponse(path=path, error=_upload_error(exc)))
+            else:
+                responses.append(FileUploadResponse(path=path, error=None))
+        return responses
+
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        raise NotImplementedError("DockerAgentBackend.upload_files is built in the next card")
+        return _from_thread(self._session._loop, lambda: self.aupload_files(files), "upload_files")
+
+    async def adownload_files(self, paths: list[str]) -> list[FileDownloadResponse]:
+        responses = []
+        for path in paths:
+            if not posixpath.isabs(path):
+                responses.append(
+                    FileDownloadResponse(path=path, content=None, error="invalid_path")
+                )
+                continue
+            responses.append(_download(path, await self._session.read_file(path)))
+        return responses
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
-        raise NotImplementedError("DockerAgentBackend.download_files is built in the next card")
+        return _from_thread(
+            self._session._loop, lambda: self.adownload_files(paths), "download_files"
+        )

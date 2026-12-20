@@ -689,3 +689,172 @@ def test_the_agent_backend_runs_commands_in_the_session_at_its_cwd(fake):
     run = fake.named("exec")[0]
     assert run[1:3] == ["-w", "/repo"]
     assert run[-7:] == ["timeout", "-s", "KILL", "11", "sh", "-c", "pytest"]
+
+
+def tar_of(name: str, content: bytes = b"", *, kind: bytes = tarfile.REGTYPE) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        info = tarfile.TarInfo(name)
+        info.type = kind
+        info.size = len(content) if kind == tarfile.REGTYPE else 0
+        tar.addfile(info, io.BytesIO(content) if kind == tarfile.REGTYPE else None)
+    return buffer.getvalue()
+
+
+def test_the_agent_backend_uploads_one_tar_per_file_and_names_the_bad_path(fake):
+    # Breaks if a batch is sent as one tar (one bad path would fail the others), a relative path
+    # reaches the CLI, or a copy that Docker refused is reported as written: the agent would
+    # believe a file exists that does not.
+    cid = "c0001".ljust(64, "0")
+    fake.when(
+        ("cp",),
+        lambda a: (  # the second copy (`/repo/a.txt` is the first) is the one Docker refuses
+            Reply(1, "", "Error response from daemon: openat bad/in: not a directory")
+            if len(fake.named("cp")) == 2
+            else Reply()
+        ),
+    )
+
+    async def body(box, base):
+        backend = (await box.session(base)).agent_backend(cwd="/repo")
+        return await backend.aupload_files(
+            [("rel.txt", b"r"), ("/repo/a.txt", b"aa"), ("/bad/in", b"b")]
+        )
+
+    got = go(body)
+    assert [r.path for r in got] == ["rel.txt", "/repo/a.txt", "/bad/in"]
+    assert got[0].error == "invalid_path"
+    assert got[1].error is None
+    assert got[2].error is not None
+    assert fake.named("cp") == [["cp", "-", f"{cid}:/"]] * 2
+    sent = [
+        proc.stdin.data
+        for call, proc in zip(fake.calls, fake.procs, strict=True)
+        if call[0] == "cp"
+    ]
+    assert [[m.name for m in members(data)] for data in sent] == [["repo/a.txt"], ["bad/in"]]
+
+
+@pytest.mark.parametrize(
+    ("docker_says", "code"),
+    [
+        ("Error response from daemon: open repo/f: permission denied", "permission_denied"),
+        (
+            "Error response from daemon: cannot overwrite directory repo/d with non-directory",
+            "is_directory",
+        ),
+    ],
+)
+def test_an_upload_failure_with_a_known_reason_gets_the_protocol_code(fake, docker_says, code):
+    # Breaks if the agent gets Docker's raw text where the protocol has a code the model knows
+    # how to act on.
+    fake.when(("cp",), Reply(1, "", docker_says))
+
+    async def body(box, base):
+        backend = (await box.session(base)).agent_backend(cwd="/repo")
+        return await backend.aupload_files([("/repo/f", b"x")])
+
+    assert [r.error for r in go(body)] == [code]
+
+
+def test_an_upload_that_meets_a_dead_daemon_raises_and_does_not_report_a_file_error(fake):
+    # Breaks if a daemon outage is reported per file: the agent would retry a sweep that cannot
+    # run, instead of the sweep stopping.
+    fake.when(("cp",), Reply(1, "", "Cannot connect to the Docker daemon at unix://x"))
+
+    async def body(box, base):
+        backend = (await box.session(base)).agent_backend(cwd="/repo")
+        await backend.aupload_files([("/repo/f", b"x")])
+
+    with pytest.raises(SandboxUnavailableError):
+        go(body)
+
+
+def test_the_agent_backend_downloads_with_cp_and_maps_each_outcome(fake):
+    # Breaks if a missing file, a directory, a relative path or an oversized file comes back as
+    # content, or one bad path hides the good ones.
+    cid = "c0001".ljust(64, "0")
+    outcomes = {
+        f"{cid}:/repo/a.txt": Reply(out=tar_of("a.txt", b"hello")),
+        f"{cid}:/repo/gone": Reply(
+            1, "", "Error response from daemon: Could not find the file /repo/gone in container"
+        ),
+        f"{cid}:/repo/d": Reply(out=tar_of("d", kind=tarfile.DIRTYPE)),
+        f"{cid}:/repo/fifo": Reply(out=tar_of("fifo", kind=tarfile.FIFOTYPE)),
+    }
+    fake.when(("cp", "-L"), lambda a: outcomes[a[2]])
+
+    async def body(box, base):
+        backend = (await box.session(base)).agent_backend(cwd="/repo")
+        return await backend.adownload_files(
+            ["/repo/a.txt", "/repo/gone", "/repo/d", "rel", "/repo/fifo"]
+        )
+
+    got = go(body)
+    assert [(r.path, r.content, r.error) for r in got] == [
+        ("/repo/a.txt", b"hello", None),
+        ("/repo/gone", None, "file_not_found"),
+        ("/repo/d", None, "is_directory"),
+        ("rel", None, "invalid_path"),
+        ("/repo/fifo", None, "/repo/fifo is not a regular file"),
+    ]
+    assert fake.named("cp") == [
+        ["cp", "-L", f"{cid}:/repo/a.txt", "-"],
+        ["cp", "-L", f"{cid}:/repo/gone", "-"],
+        ["cp", "-L", f"{cid}:/repo/d", "-"],
+        ["cp", "-L", f"{cid}:/repo/fifo", "-"],
+    ]
+
+
+def test_a_file_cut_at_the_output_cap_is_an_error_not_a_short_file(fake, monkeypatch):
+    # Breaks if a download past the cap returns its first bytes as if they were the file.
+    monkeypatch.setattr(docker_module, "MAX_OUTPUT", 100)
+    monkeypatch.setattr(docker_module, "_TAR_OVERHEAD", 2048)
+    fake.when(("cp", "-L"), Reply(out=tar_of("big", b"x" * 5000)))
+
+    async def body(box, base):
+        backend = (await box.session(base)).agent_backend(cwd="/repo")
+        return await backend.adownload_files(["/repo/big"])
+
+    (got,) = go(body)
+    assert got.content is None
+    assert "larger than 100 bytes" in got.error
+
+
+def test_the_blocking_tools_hop_to_the_loop_and_refuse_to_run_on_it(fake):
+    # Breaks if `execute` or `upload_files` is called on the loop's own thread and waits for
+    # itself (a hang), or if from a worker thread (what `invoke` uses) it cannot reach the session.
+    async def body(box, base):
+        backend = (await box.session(base)).agent_backend(cwd="/repo")
+        with pytest.raises(SandboxError, match=r"aexecute\(\)"):
+            backend.execute("true")
+        with pytest.raises(SandboxError, match=r"aupload_files\(\)"):
+            backend.upload_files([("/a", b"")])
+        with pytest.raises(SandboxError, match=r"adownload_files\(\)"):
+            backend.download_files(["/a"])
+        run = await asyncio.to_thread(backend.execute, "true")
+        up = await asyncio.to_thread(backend.upload_files, [("/a", b"1")])
+        assert (run.exit_code, [r.error for r in up]) == (0, [None])
+
+    go(body)
+
+
+def test_a_cancelled_agent_command_still_finishes_and_the_next_waits_for_it(fake):
+    # Breaks if cancelling the caller kills the command mid-way or frees the session lock: the
+    # next command would run inside the first one (FACTS 9). Order of docker calls proves the
+    # first exec and its clean-up ran to the end before the second began.
+    fake.when(lambda a: a[0] == "exec" and a[-1] == "slow", Reply(0, "", "", delay=0.3))
+
+    async def body(box, base):
+        backend = (await box.session(base)).agent_backend(cwd="/repo")
+        first = asyncio.ensure_future(backend.aexecute("slow"))
+        await asyncio.sleep(0.05)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        return await backend.aexecute("next")
+
+    assert go(body).exit_code == 0
+    shown = [(c[-1] if "sh" in c and "timeout" in c else "reap") for c in fake.named("exec")]
+    assert shown == ["slow", "reap", "next", "reap"]
+    assert not any(proc.killed for proc in fake.procs)
