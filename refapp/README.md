@@ -18,7 +18,7 @@ refapp/
   prompts.py       system prompts for planner, coder, reviewer (method only, no task rules)
   team.py          build_team(): the Deep Agents team
   app.py           RefApp / APP: the team as a nemogate.proof.app.App (what the runner needs)
-  sandbox.py       build the Contree seed image; seed_sha()
+  sandbox.py       build the seed image on a Sandbox (`seed_image_on`); seed_sha()
   tests/
 ```
 
@@ -259,10 +259,10 @@ and async runs; evidence in docs/FACTS.md §7 (`refapp/tests/test_agent_name.py`
 
 `APP = RefApp()` implements `nemogate.proof.app.App`, so `src/nemogate/proof/` knows this folder only as the default of
 `NEMOGATE_APP` (`src/nemogate/proof/README.md`, "Choosing the app"). It maps
-`repo_root` to `sandbox.REPO`, `tasks()` to `load_tasks()`, `base_image(client)` to
-`sandbox.seed_image`, `build(...)` to `build_team` with the same `middleware`,
-`subagent_middleware` and `checkpointer`, and `task_success(session, task)` to
-`sandbox.task_success(session, task.check.name, task.check.read_bytes())`. The runner passes one
+`repo_root` to `sandbox.REPO`, `tasks()` to `load_tasks()`, `base_image(sandbox)` to
+`sandbox.seed_image_on`, `build(...)` to `build_team` with the same `middleware`,
+`subagent_middleware` and `checkpointer`, and `task_success(sandbox, image, task)` to
+`sandbox.task_success_on(sandbox, image, task.check.name, task.check.read_bytes())`. The runner passes one
 list as both `middleware` and `subagent_middleware`; Deep Agents accepts the shared instance and
 it still sees `lc_agent_name` `None` for the planner and `"coder"` for the coder
 (`refapp/tests/test_app.py`).

@@ -12,19 +12,19 @@ INSTALL = r"pip install nemogate\[proof\]"
 
 def test_import_extra_names_the_install_command_for_a_missing_module(monkeypatch):
     # Breaks if import_extra lets the bare ModuleNotFoundError through: a core install would show
-    # "No module named 'contree_sdk'" and not say which extra to install.
-    monkeypatch.setitem(sys.modules, "contree_sdk", None)
+    # "No module named ..." and not say which extra to install. The default extra is `proof`.
+    monkeypatch.setitem(sys.modules, "some_extra_module", None)
     with pytest.raises(ImportError, match=INSTALL) as info:
-        import_extra("contree_sdk")
-    assert "contree_sdk is not installed" in str(info.value)
+        import_extra("some_extra_module")
+    assert "some_extra_module is not installed" in str(info.value)
 
 
 def test_import_extra_names_the_extra_it_is_given(monkeypatch):
-    # Breaks if the hint is fixed to `proof`: the Contree adapter's modules would send users to an
-    # extra that no longer installs the SDK.
-    monkeypatch.setitem(sys.modules, "contree_sdk", None)
-    with pytest.raises(ImportError, match=r"pip install nemogate\[contree\]"):
-        import_extra("contree_sdk", "contree")
+    # Breaks if the hint is fixed to `proof`: a sandbox adapter's modules would send users to an
+    # extra that does not install what they are missing.
+    monkeypatch.setitem(sys.modules, "some_adapter_module", None)
+    with pytest.raises(ImportError, match=r"pip install nemogate\[some-adapter\]"):
+        import_extra("some_adapter_module", "some-adapter")
 
 
 def test_import_extra_returns_an_installed_module():

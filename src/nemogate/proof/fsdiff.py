@@ -2,7 +2,6 @@
 
 import json
 import shlex
-from uuid import UUID
 
 from nemogate.schemas.enums import FsOp
 from nemogate.schemas.run import FsChange
@@ -78,11 +77,6 @@ SCRIPT = (
     .replace("@MARK@", repr(BLANK_MARK))
 )
 
-# Output cap for the snapshot command. The SDK's own default is 65535 bytes
-# (contree_sdk/config.py:46), too small for a repo with many files; a hit is reported as an
-# error below, never parsed. Same value the sandbox backend uses (FACTS §3).
-_MAX_OUTPUT_BYTES = 10 * 1024 * 1024
-
 
 def _command(root: str) -> str:
     return f"python3 -c {shlex.quote(SCRIPT)} {shlex.quote(root)}"
@@ -100,19 +94,13 @@ def _path_map(stdout: str, label: str) -> dict[str, str]:
     return files
 
 
-async def snapshot(target, image: str, root: str, *, timeout: int = 120) -> dict[str, str]:
+async def snapshot(sandbox, image: str, root: str, *, timeout: int = 120) -> dict[str, str]:
     """Map every file under `root` in the image to "sha256:<hex>", symlinks to "symlink:<target>".
 
-    `target` is a `Sandbox` (its `run_on` runs the script) or, until the runner moves to the
-    seam, a Contree client. A blank file (empty or whitespace-only, see BLANK_LIMIT) gets
-    BLANK_MARK after its hash. One disposable command, so the image is untouched.
+    `sandbox` is a `Sandbox`: its `run_on` runs the script, so the image is untouched and the
+    output cap is the sandbox's. A blank file (empty or whitespace-only, see BLANK_LIMIT) gets
+    BLANK_MARK after its hash.
     """
-    if hasattr(target, "run_on"):
-        return await _snapshot_sandbox(target, image, root, timeout)
-    return await _snapshot_client(target, image, root, timeout=timeout)
-
-
-async def _snapshot_sandbox(sandbox, image: str, root: str, timeout: int) -> dict[str, str]:
     label = f"{image}:{root}"
     done = await sandbox.run_on(image, _command(root), timeout=timeout)
     if done.exit_code != 0:
@@ -122,28 +110,6 @@ async def _snapshot_sandbox(sandbox, image: str, root: str, timeout: int) -> dic
     if done.truncated:
         raise RuntimeError(f"snapshot of {label} output was truncated")
     return _path_map(done.stdout, label)
-
-
-async def _snapshot_client(client, image_uuid: str, root: str, *, timeout: int) -> dict[str, str]:
-    image = await client.images.use(UUID(image_uuid))
-    # `run` keywords: contree_sdk/sdk/objects/image_like/_base.py:126-143 (shell, timeout,
-    # disposable, truncate_output_at). Awaiting it returns an image in state SUCCEEDED with
-    # `.exit_code` (:416), `.stdout`/`.stderr` (:406-413, str) and `.result.truncated`
-    # (contree_sdk/sdk/objects/image_like/result.py:21-26).
-    done = await image.run(
-        shell=_command(root),
-        disposable=True,
-        timeout=timeout,
-        truncate_output_at=_MAX_OUTPUT_BYTES,
-    )
-    if done.exit_code != 0:
-        raise RuntimeError(
-            f"snapshot of {image_uuid}:{root} failed with exit code {done.exit_code}: "
-            f"{str(done.stderr)[-500:]}"
-        )
-    if done.result.truncated:
-        raise RuntimeError(f"snapshot of {image_uuid}:{root} output was truncated")
-    return _path_map(done.stdout, f"{image_uuid}:{root}")
 
 
 def _is_blank(value: str) -> bool:

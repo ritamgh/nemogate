@@ -25,9 +25,8 @@ src/nemogate/proof/
   boundaries.py BoundaryRecorder middleware, boundaries.json / fork.json formats, fork point,
                 checkpoint database copy
   runner.py     Runner (one run, many runs, forks) and run(), the cross-owner function
-  sandbox.py    ShieldedContreeSandbox(session, cwd=None): ContreeSandbox whose `aexecute` survives
-                its caller being cancelled (deepagents' grep/glob `wait_for`), so the session is
-                never left executing, and which runs every command from `cwd`
+  sandbox.py    the Sandbox / Session interface, the registry (`get_sandbox`) and `shielded`, the
+                cancel-safety pattern every backend's agent backend uses
   budget.py     N per arm from a bucket and a cost per run; `python -m nemogate.proof.budget`
   carriage.py   did the target rule survive the planner's handoff; compaction evidence
   stats.py      Wilson and Newcombe intervals, pooling of finished runs, results.json; `python -m nemogate.proof.stats`
@@ -47,7 +46,7 @@ refapp/app.py   the reference app's App (owned by refapp, listed here because th
 ```python
 SKIP_DIRS = frozenset({"__pycache__", ".pytest_cache"})   # generic Python caches only
 SKIP_SUFFIXES = frozenset({".pyc"})
-async def snapshot(client, image_uuid: str, root: str, *, timeout: int = 120) -> dict[str, str]
+async def snapshot(sandbox, image: str, root: str, *, timeout: int = 120) -> dict[str, str]
     # repo-relative POSIX path -> "sha256:<hex>" for every regular file under `root` in the image,
     # "symlink:<target>" for a symlink (never followed). SKIP_DIRS names skip real DIRECTORIES
     # only (a regular file or symlink called `__pycache__` is recorded); SKIP_SUFFIXES skip
@@ -55,11 +54,11 @@ async def snapshot(client, image_uuid: str, root: str, *, timeout: int = 120) ->
     # A BLANK regular file (empty or only ASCII whitespace, `bytes.strip() == b""`, size at most
     # BLANK_LIMIT = 64 KiB) gets BLANK_MARK (":blank") after its hash: "sha256:<hex>:blank". The
     # hash of every other file is the plain "sha256:<hex>", so equality still means same bytes.
-    # Runs ONE command, disposable, on a plain image: `image = await client.images.use(UUID(uuid))`
-    # then `await image.run(shell=..., disposable=True, timeout=timeout)` (never on a session:
-    # FACTS §3). The command is `python3 -c <script>` that prints one JSON object on stdout
-    # (handles any file name: spaces, newlines, unicode). Raises RuntimeError on a non-zero
-    # exit, truncated output (`result.result.truncated` or equivalent) or unparsable JSON.
+    # Runs ONE command, disposable, with `sandbox.run_on(image, command, timeout=timeout)` (never
+    # on a session: the image stays unchanged). The command is `python3 -c <script>` that prints
+    # one JSON object on stdout (handles any file name: spaces, newlines, unicode). Raises
+    # RuntimeError on a non-zero exit, truncated output (`CommandResult.truncated`, the sandbox's
+    # cap) or unparsable JSON.
 def diff(base: dict[str, str], final: dict[str, str]) -> list[FsChange]
     # added (only in final), deleted (only in base), modified (both, different value).
     # Sorted by path. Unchanged paths are absent.
