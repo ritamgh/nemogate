@@ -10,11 +10,18 @@ changes. Commands run in a tiny shell interpreter that knows only what the tests
 `CommandTimedOutError` when N exceeds the timeout. Anything else is "command not found" (127).
 A command such as `frobnicate` fails loudly instead of passing on nothing. `a && b` is supported.
 
+One more command is recognised: fsdiff's snapshot script (`python3 -c <fsdiff.SCRIPT> ROOT`). It
+is answered in-process from the files, by the same rules as the script (a test in test_fsdiff.py
+runs both on one tree and checks they agree), so runner tests get real before/after snapshots
+without a python subprocess per image.
+
 The agent backend executes the same mini shell, so `BaseSandbox` helpers that need python
 (read, edit, grep) do not work on it; tests of those need a real backend.
 """
 
 import asyncio
+import hashlib
+import json
 import posixpath
 import re
 import shlex
@@ -27,6 +34,7 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.sandbox import BaseSandbox
 
+from nemogate.proof import fsdiff
 from nemogate.proof.sandbox import (
     MAX_OUTPUT,
     CommandResult,
@@ -38,6 +46,33 @@ from nemogate.proof.sandbox import (
 )
 
 Files = dict[str, bytes]
+
+
+def _snapshot(files: Files, root: str) -> tuple[int, str, str]:
+    """What `fsdiff.SCRIPT` prints for `root` over `files`; no symlinks exist in a fake image.
+
+    A directory is any prefix of a file's path, so a root with no file under it is "not a
+    directory", as for the script on a path that is missing.
+    """
+    prefix = posixpath.normpath(root).rstrip("/") + "/"
+    out: dict[str, str] = {}
+    exists = False
+    for path, data in sorted(files.items()):
+        if not path.startswith(prefix):
+            continue
+        exists = True
+        parts = path[len(prefix) :].split("/")
+        if any(part in fsdiff.SKIP_DIRS for part in parts[:-1]):
+            continue
+        if parts[-1].endswith(tuple(fsdiff.SKIP_SUFFIXES)):
+            continue
+        blank = len(data) <= fsdiff.BLANK_LIMIT and not data.strip()
+        out["/".join(parts)] = (
+            "sha256:" + hashlib.sha256(data).hexdigest() + (fsdiff.BLANK_MARK if blank else "")
+        )
+    if not exists:
+        return 1, "", f"snapshot root is not a directory: {root}\n"
+    return 0, json.dumps(out), ""
 
 
 class _Shell:
@@ -56,6 +91,10 @@ class _Shell:
         return re.sub(r"\$(\w+)", lambda m: self.env.get(m.group(1), ""), word)
 
     def run(self, command: str) -> tuple[int, str, str]:
+        if command.startswith("python3 -c "):
+            argv = shlex.split(command)
+            if len(argv) == 4 and argv[2] == fsdiff.SCRIPT:
+                return _snapshot(self.files, self.path(argv[3]))
         out, err, code = [], [], 0
         for part in command.split("&&"):
             code, o, e = self.one(part)
@@ -167,7 +206,7 @@ class FakeSandbox:
         return image in self._images
 
     async def session(self, image: str, *, network: bool = False) -> "FakeSession":
-        session = FakeSession(self, dict(self._image(image)), network)
+        session = FakeSession(self, dict(self._image(image)), network, image)
         self.sessions.append(session)
         return session
 
@@ -190,10 +229,11 @@ class FakeSandbox:
 
 
 class FakeSession:
-    def __init__(self, sandbox: FakeSandbox, files: Files, network: bool):
+    def __init__(self, sandbox: FakeSandbox, files: Files, network: bool, image: str):
         self.sandbox = sandbox
         self.files = files
         self.network = network
+        self.image = image  # the image it started from, for tests that ask where a run began
         self.closed = False
         self.commands: list[str] = []
         self.lock = asyncio.Lock()

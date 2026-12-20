@@ -412,6 +412,57 @@ def test_snapshot_through_run_on_matches_the_client_path_on_the_same_tree(tmp_pa
     }
 
 
+def test_the_fake_sandbox_snapshot_agrees_with_the_real_script_on_the_same_tree(tmp_path):
+    """Catches the fake's in-process snapshot drifting from fsdiff.SCRIPT (a skip rule, the blank
+    mark, the size limit), which would make every runner test pass on snapshots no real backend
+    gives. The script runs for real on disk; the fake answers from memory."""
+    tree = {
+        "app/core/main.py": b"print('hi')\n",
+        "notes with space.txt": b"hello\n",
+        "multi\nline.txt": b"newline name\n",
+        "café/日本.txt": b"unicode\n",
+        "empty.txt": b"",
+        "ws.txt": b" \n\t",
+        "big_blank.txt": b" " * (fsdiff.BLANK_LIMIT + 1),
+        "edge_blank.txt": b" " * fsdiff.BLANK_LIMIT,
+        "__pycache__/x.pyc": b"\x00junk",
+        "app/__pycache__/y.cpython-312.pyc": b"\x00junk",
+        ".pytest_cache/y": b"cache",
+        "z.pyc": b"\x00junk",
+        "odd/pkg.pyc/mod.py": b"x = 1\n",  # a directory named like a skipped suffix is content
+        "odd2/__pycache__": b"a file, not a cache",  # so is a file named like a skipped dir
+    }
+    root = tmp_path / "repo"
+    files = {str(root / rel): data for rel, data in tree.items()}
+    files[str(tmp_path / "outside.txt")] = b"not under the root"
+    real_box, real_image = sandbox_with(files)
+    fake = FakeSandbox({"seed": files})
+    fake_image = asyncio.run(fake.image_from("seed"))
+    real = asyncio.run(snapshot(real_box, real_image, str(root)))
+    assert asyncio.run(snapshot(fake, fake_image, str(root))) == real
+    assert set(real) == {
+        "app/core/main.py",
+        "notes with space.txt",
+        "multi\nline.txt",
+        "café/日本.txt",
+        "empty.txt",
+        "ws.txt",
+        "big_blank.txt",
+        "edge_blank.txt",
+        "odd/pkg.pyc/mod.py",
+        "odd2/__pycache__",
+    }
+    assert real["ws.txt"].endswith(":blank") and real["edge_blank.txt"].endswith(":blank")
+    assert not real["big_blank.txt"].endswith(":blank")
+
+
+def test_the_fake_sandbox_snapshot_of_a_missing_root_fails_as_the_script_does(tmp_path):
+    fake = FakeSandbox()
+    image = asyncio.run(fake.image_from("seed"))
+    with pytest.raises(RuntimeError, match="exit code 1.*not a directory"):
+        asyncio.run(snapshot(fake, image, str(tmp_path / "missing")))
+
+
 def test_snapshot_through_run_on_leaves_the_image_unchanged(tmp_path):
     root = tmp_path / "repo"
     sandbox, image = sandbox_with({str(root / "a.txt"): b"x"})
