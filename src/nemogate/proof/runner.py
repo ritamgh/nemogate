@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from nemogate.common import ConfigError, MissingEnvError, SpendCapReached, env, get_model
+from nemogate.common import ConfigError, MissingEnvError, SpendCapReached, get_model
 from nemogate.common.env import COMPACT_KEEP_ENV, COMPACT_TOKENS_ENV, is_live
 from nemogate.common.spend import run_scope, run_totals
 from nemogate.gate.operators import MutationFailed, NothingToMutate, make_operator
@@ -84,14 +84,10 @@ SUBAGENT_STEP_LIMIT = 240
 
 
 def _default_client() -> Any:
-    # imported here so tests never need the SDK client
-    Contree = import_extra("contree_sdk", "contree").Contree
+    # The Contree client now lives in the adapter; the runner moves to the sandbox seam in C8.
+    from nemogate.adapters.contree import default_client
 
-    # contree-sdk resolves its credentials when `Contree()` is built and sends an unset
-    # variable's name as the credential (FACTS §3, §9), so load `.env` and check first.
-    env.load_dotenv()
-    env.require_env("NEBIUS_API_KEY", "NEBIUS_PROJECT_ID")
-    return Contree()
+    return default_client()
 
 
 class NoForkPoint(ValueError):

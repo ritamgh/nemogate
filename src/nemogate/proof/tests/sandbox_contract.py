@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from nemogate.proof.sandbox_api import (
+from nemogate.proof.sandbox import (
     CommandTimedOutError,
     ImageNotFoundError,
     Sandbox,

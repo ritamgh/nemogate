@@ -27,7 +27,7 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.sandbox import BaseSandbox
 
-from nemogate.proof.sandbox_api import (
+from nemogate.proof.sandbox import (
     MAX_OUTPUT,
     CommandResult,
     CommandTimedOutError,

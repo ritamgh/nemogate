@@ -30,9 +30,13 @@ class ShieldedContreeSandbox(ContreeSandbox):
     not in the repo (FACTS §9).
     """
 
-    def __init__(self, session, *, cwd: str | None = None):
+    def __init__(self, session, *, cwd: str | None = None, lock: asyncio.Lock | None = None):
         super().__init__(session)
         self._cwd = cwd
+        if lock is not None:
+            # The driver's session shares its one-command lock, so its own commands, checkpoints
+            # and the agent's commands run one at a time.
+            self._lock = lock
 
     async def _run(self, command: str, timeout: int | None) -> ExecuteResponse:
         # Mirrors ContreeSandbox.aexecute (contree_sdk/langchain/sandbox.py), plus `cwd`.

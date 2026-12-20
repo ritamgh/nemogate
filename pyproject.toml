@@ -23,6 +23,9 @@ dependencies = [
 [project.entry-points."nemogate.providers"]
 token_factory = "nemogate.adapters.token_factory:create_chat_model"
 
+[project.entry-points."nemogate.sandboxes"]
+contree = "nemogate.adapters.contree:create_sandbox"
+
 [project.optional-dependencies]
 nebius = [
     "langchain-openai>=1.7.0",

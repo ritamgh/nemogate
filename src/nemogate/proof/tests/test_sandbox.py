@@ -6,8 +6,8 @@ import gc
 import pytest
 
 from nemogate.common import providers
-from nemogate.proof import sandbox_api
-from nemogate.proof.sandbox_api import (
+from nemogate.proof import sandbox as sandbox_module
+from nemogate.proof.sandbox import (
     ENTRY_POINT_GROUP,
     CommandResult,
     SandboxUnavailableError,
@@ -24,7 +24,7 @@ from .sandbox_contract import SandboxContract, go
 @pytest.fixture(autouse=True)
 def _registry(monkeypatch):
     # A test's registrations never leak into the next one.
-    monkeypatch.setattr(sandbox_api, "_REGISTRY", dict(sandbox_api._REGISTRY))
+    monkeypatch.setattr(sandbox_module, "_REGISTRY", dict(sandbox_module._REGISTRY))
 
 
 class TestFakeSandboxContract(SandboxContract):
@@ -98,7 +98,7 @@ def test_a_closed_fake_session_refuses_commands():
     async def body(sandbox, base):
         session = await sandbox.session(base)
         await session.aclose()
-        with pytest.raises(sandbox_api.SandboxError, match="closed"):
+        with pytest.raises(sandbox_module.SandboxError, match="closed"):
             await session.run("echo hi")
 
     go(FakeSandbox, "base:1", body)
@@ -125,7 +125,7 @@ def test_an_unknown_name_error_lists_the_registered_names():
     # Breaks if an unknown name falls back to a default backend or the error hides what exists.
     register_sandbox("fake", lambda options: FakeSandbox())
     register_sandbox("other", lambda options: FakeSandbox())
-    with pytest.raises(sandbox_api.UnknownSandboxError) as caught:
+    with pytest.raises(sandbox_module.UnknownSandboxError) as caught:
         get_sandbox("nope")
     assert "'nope'" in str(caught.value)
     assert "fake, other" in str(caught.value)
@@ -152,7 +152,7 @@ def _entry_points(monkeypatch, *eps):
         seen_groups.append(group)
         return list(eps)
 
-    monkeypatch.setattr(sandbox_api.metadata, "entry_points", fake)
+    monkeypatch.setattr(sandbox_module.metadata, "entry_points", fake)
     return seen_groups
 
 
@@ -202,7 +202,7 @@ def test_a_missing_extra_without_metadata_gives_generic_words(monkeypatch):
 def test_the_install_hint_is_the_one_the_providers_use():
     # Breaks if the sandbox registry grows its own copy of the hint logic: the two registries
     # would drift. The hint must be public in common/providers.
-    assert sandbox_api.install_hint is providers.install_hint
+    assert sandbox_module.install_hint is providers.install_hint
 
 
 def test_a_loaded_entry_point_is_remembered(monkeypatch):

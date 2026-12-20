@@ -6,9 +6,6 @@ files, hands out an immutable image id of its state (`checkpoint`) and gives the
 deepagents backend. Backends (Docker, Contree, the test fake) register a factory under a name;
 the config's `sandbox` picks the name. The core names no vendor.
 
-This module is temporarily `sandbox_api`; the sandbox-seam card that moves the Contree driver
-renames it to `sandbox`.
-
 Semantics every backend keeps (the contract suite in `proof/tests/sandbox_contract.py` checks them):
 a checkpoint id never changes content; two sessions from one image share nothing writable; a
 non-zero exit code is a result, not an error; `run_on` never changes its image.
