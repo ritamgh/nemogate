@@ -46,7 +46,13 @@ from nemogate.proof.carriage import (
     write_carriage,
 )
 from nemogate.proof.fsdiff import diff, snapshot
-from nemogate.proof.sandbox import Sandbox, SandboxUnavailableError, Session, get_sandbox
+from nemogate.proof.sandbox import (
+    Sandbox,
+    SandboxUnavailableError,
+    Session,
+    UnknownSandboxError,
+    get_sandbox,
+)
 from nemogate.proof.step_cap import StepCap
 from nemogate.schemas.config import AppConfig, load_config
 from nemogate.schemas.contracts import EvaluateFn, MakeMiddlewareFn
@@ -83,9 +89,14 @@ STOPS_THE_SWEEP = (SpendCapReached, ConfigError, MissingEnvError, SandboxUnavail
 SUBAGENT_STEP_LIMIT = 240
 
 
-def _default_sandbox() -> Sandbox:
-    # The sweeps so far ran on Contree; the config will name the backend (card C12).
-    return get_sandbox("contree")({})
+def sandbox_factory_for(config: AppConfig) -> Callable[[], Sandbox]:
+    """A factory of new sandboxes of the backend `config.sandbox` names, with its
+    `config.sandboxes` options. An unknown name raises `UnknownSandboxError` (it lists the
+    registered ones) and a backend whose extra is missing raises `SandboxUnavailableError`, both
+    here, before any run starts."""
+    make = get_sandbox(config.sandbox)
+    options = config.sandboxes.get(config.sandbox, {})
+    return lambda: make(options)
 
 
 class NoForkPoint(ValueError):
@@ -134,7 +145,7 @@ class Runner:
         ledger: Ledger,
         config: AppConfig,
         runs_dir: Path,
-        sandbox_factory: Callable[[], Sandbox] = _default_sandbox,
+        sandbox_factory: Callable[[], Sandbox] | None = None,
         backend_factory: Callable[[Session], Any] | None = None,
         ledger_hash_fn: Callable[[Ledger], str] = record.ledger_hash,
         recursion_limit: int = 60,
@@ -149,7 +160,8 @@ class Runner:
         self.ledger = ledger
         self.config = config
         self.runs_dir = runs_dir
-        self.sandbox_factory = sandbox_factory  # one sandbox per run, closed when the run ends
+        # one sandbox per run, closed when the run ends; None means the backend the config names
+        self.sandbox_factory = sandbox_factory or sandbox_factory_for(config)
         self.backend_factory = backend_factory or self._default_backend
         self.ledger_hash_fn = ledger_hash_fn
         self.recursion_limit = recursion_limit
@@ -1205,10 +1217,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     dropped = {(t, a.value, o.value) for t, a, o, _ in refused}
     if args.top_up:
-        sweep = default_runner(args.runs_dir)
         try:
+            sweep = default_runner(args.runs_dir)
             repro = sweep.reproducibility(args.repo_ref)
-        except ValueError as exc:
+        except (ValueError, UnknownSandboxError, SandboxUnavailableError) as exc:
             print(f"refusing to run: {exc}", file=sys.stderr)
             return 2
         cells = sweep_status.top_up_plan(
@@ -1255,7 +1267,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    sweep = sweep or default_runner(args.runs_dir)
+    try:
+        sweep = sweep or default_runner(args.runs_dir)
+    except (UnknownSandboxError, SandboxUnavailableError) as exc:
+        print(f"refusing to run: {exc}", file=sys.stderr)
+        return 2
     extra = {} if seeds is None else {"seeds": seeds}
     try:
         if paired:
@@ -1264,7 +1280,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             records = sweep.run(
                 args.tasks, args.arms, args.operators, args.n, args.repo_ref, **extra
             )
-    except SpendCapReached as exc:
+    except (SpendCapReached, SandboxUnavailableError) as exc:
         print(f"stopped: {exc}", file=sys.stderr)
         _print_summary(sweep.records, sweep.errors, "before the stop")
         return 3

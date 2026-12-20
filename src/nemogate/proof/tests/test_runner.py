@@ -494,9 +494,17 @@ def test_the_default_backend_is_the_sessions_own_with_the_app_repo_root_as_its_d
     assert (cwd, commands) == ("/srv/checkout", ["pwd"])
 
 
-def test_the_default_sandbox_is_the_registered_contree_one(monkeypatch):
-    """Catches a default runner that names no backend, or builds one directly: until the config
-    names the sandbox (card C12) the sweeps' backend resolves through the registry."""
+def _config_naming(sandbox: str | None, **options):
+    data = load_config(ROOT / "config.yaml").model_dump(mode="json")
+    data.pop("sandbox", None)
+    if sandbox is not None:
+        data["sandbox"] = sandbox
+    data["sandboxes"] = options
+    return runner.AppConfig.model_validate(data)
+
+
+def test_the_default_sandbox_is_the_one_the_config_names(monkeypatch):
+    """Catches a runner that hard-codes a backend, or ignores `sandboxes.<name>` options."""
     made = []
     marker = object()
 
@@ -504,9 +512,43 @@ def test_the_default_sandbox_is_the_registered_contree_one(monkeypatch):
         made.append(options)
         return marker
 
-    monkeypatch.setitem(sandbox_seam._REGISTRY, "contree", factory)
-    assert runner._default_sandbox() is marker
-    assert made == [{}]
+    monkeypatch.setitem(sandbox_seam._REGISTRY, "tmpbox", factory)
+    config = _config_naming("tmpbox", tmpbox={"a": 1})
+    assert runner.sandbox_factory_for(config)() is marker
+    assert made == [{"a": 1}]
+    # No options section for the name: the factory gets an empty mapping.
+    runner.sandbox_factory_for(_config_naming("tmpbox"))()
+    assert made[-1] == {}
+
+
+def test_a_config_without_sandbox_builds_the_docker_backend(monkeypatch):
+    # Catches the default drifting from "docker" (the built-in backend) to another name.
+    marker = object()
+    monkeypatch.setitem(sandbox_seam._REGISTRY, "docker", lambda options: marker)
+    assert runner.sandbox_factory_for(_config_naming(None))() is marker
+
+
+def test_default_runner_refuses_an_unknown_sandbox_and_lists_the_registered_ones(
+    monkeypatch, tmp_path
+):
+    """Catches an unknown name failing late (mid-sweep, after credit is spent) or with no list."""
+    ledger = tmp_path / "nemogate.yaml"
+    ledger.write_text(LEDGER_YAML)
+    monkeypatch.setitem(
+        sys.modules, "nemogate.oracle", _module("nemogate.oracle", evaluate=lambda *a: [])
+    )
+    monkeypatch.setitem(
+        sys.modules, "nemogate.gate", _module("nemogate.gate", make_middleware=lambda rc: [])
+    )
+    monkeypatch.setattr(runner, "LEDGER_PATH", ledger)
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        (ROOT / "config.yaml").read_text() + "\nsandbox: nosuchbox\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(runner, "CONFIG_PATH", config_file)
+    with pytest.raises(sandbox_seam.UnknownSandboxError, match="docker") as caught:
+        runner.default_runner(tmp_path / "runs")
+    assert "nosuchbox" in str(caught.value)
 
 
 def test_run_one_writes_emptied_true_for_a_file_the_run_wiped_and_old_diffs_still_load(tmp_path):
@@ -1714,6 +1756,20 @@ def test_arun_stops_for_a_failure_no_later_run_can_avoid_and_writes_no_error_jso
     assert len(list(h.runs_dir.iterdir())) == 2  # the finished run and the stopped one
 
 
+def test_arun_stops_when_the_sandbox_factory_reports_the_backend_unavailable(tmp_path):
+    # Breaks if a missing docker daemon or uninstalled adapter, raised by the sandbox factory
+    # inside a run, is recorded as one crashed run and the sweep carries on to the next.
+    def unavailable():
+        raise SandboxUnavailableError("docker daemon not reachable; start docker")
+
+    h = Harness(tmp_path, sandbox_factory=unavailable)
+    with pytest.raises(SandboxUnavailableError, match="start docker"):
+        sweep_three(h)
+    assert h.app.builds <= 1
+    assert error_folders(h) == []
+    assert h.runner.records == []
+
+
 def test_arun_stops_when_the_spend_cap_is_only_the_cause_of_the_error(tmp_path):
     # Breaks if a library that wraps the cap error (raise ... from cap) turns it into an
     # ordinary crash that the sweep carries on past.
@@ -1778,6 +1834,28 @@ def test_cli_reports_a_spend_cap_stop_and_exits_3(tmp_path, monkeypatch, capsys)
     out = capsys.readouterr()
     assert "stopped: Spend cap reached: $1 spent" in out.err
     assert "runs: 1 ok, 0 errored before the stop" in out.out.splitlines()
+
+
+def test_cli_refuses_an_unknown_sandbox_before_any_run_and_exits_2(monkeypatch, capsys):
+    # Breaks if a misspelt `sandbox:` in config.yaml ends in a bare traceback instead of the
+    # list of registered backends.
+    def refuse(runs_dir=None):
+        raise sandbox_seam.UnknownSandboxError("unknown sandbox 'x'; registered sandboxes: docker")
+
+    monkeypatch.setattr(runner, "is_live", lambda: True)
+    monkeypatch.setattr(runner, "default_runner", refuse)
+    args = ["--tasks", "X1", "--arms", "natural", "--operators", "none", "--n", "1", "--yes"]
+    assert runner.main(args) == 2
+    assert "registered sandboxes: docker" in capsys.readouterr().err
+
+
+def test_cli_reports_an_unavailable_sandbox_as_a_stop_and_exits_3(tmp_path, monkeypatch, capsys):
+    # Breaks if a missing docker daemon mid-sweep ends in a traceback, or is counted as a run.
+    h = Harness(
+        tmp_path, {"stops_on": {1: SandboxUnavailableError("docker daemon not running; start it")}}
+    )
+    assert cli_with(h, monkeypatch, "--tasks", "X1", "--n", "2", "--yes") == 3
+    assert "stopped: docker daemon not running; start it" in capsys.readouterr().err
 
 
 # ---- --top-up ---------------------------------------------------------------------------------

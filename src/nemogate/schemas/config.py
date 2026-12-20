@@ -40,6 +40,10 @@ class AppConfig(BaseModel):
     model_config = STRICT
     provider: NonEmptyStr  # required: which registered model provider get_model uses when live
     providers: dict[NonEmptyStr, dict[str, Any]] = Field(default_factory=dict)  # name -> settings
+    # Which registered sandbox backend proof runs on, and its settings. Not part of `safe_config`
+    # (so `safe_config_hash` is unchanged); a run record names the backend that made its images.
+    sandbox: NonEmptyStr = "docker"
+    sandboxes: dict[NonEmptyStr, dict[str, Any]] = Field(default_factory=dict)  # name -> settings
     models: dict[Role, ModelConfig]
     safe_config: SafeConfig
     budget: BudgetConfig

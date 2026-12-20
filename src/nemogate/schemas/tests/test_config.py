@@ -211,9 +211,62 @@ def test_config_names_no_vendor_in_its_schema_fields():
     assert set(AppConfig.model_fields) == {
         "provider",
         "providers",
+        "sandbox",
+        "sandboxes",
         "models",
         "safe_config",
         "budget",
     }
     with pytest.raises(ValidationError):
         AppConfig.model_validate({**_committed_config_data(), "token_factory": {"base_url": "x"}})
+
+
+LITERAL_CONFIG = {
+    "provider": "token_factory",
+    "models": {
+        "helper": {"temperature": 0},
+        "sut": {"temperature": 1.0, "top_p": 0.95},
+        "planner": {"temperature": 0},
+    },
+    "safe_config": {"response_format": "json_schema", "thinking": False},
+    "budget": {"total_usd": 60, "stop_at_fraction": 0.8},
+}
+
+
+def test_a_config_without_sandbox_loads_as_docker():
+    # Breaks if `sandbox` becomes required (every existing config.yaml stops loading) or if the
+    # default is not the built-in docker backend.
+    config = AppConfig.model_validate(LITERAL_CONFIG)
+    assert config.sandbox == "docker"
+    assert config.sandboxes == {}
+
+
+def test_config_names_the_sandbox_and_its_options():
+    config = AppConfig.model_validate(
+        {**LITERAL_CONFIG, "sandbox": "contree", "sandboxes": {"contree": {"region": "eu"}}}
+    )
+    assert config.sandbox == "contree"
+    assert config.sandboxes == {"contree": {"region": "eu"}}
+
+
+def test_a_blank_sandbox_name_is_rejected():
+    # Breaks if `sandbox` loses NonEmptyStr: a blank name would reach get_sandbox.
+    with pytest.raises(ValidationError):
+        AppConfig.model_validate({**LITERAL_CONFIG, "sandbox": ""})
+
+
+def test_the_sandbox_settings_do_not_change_safe_config_hash():
+    # Breaks if sandbox/sandboxes leak into safe_config_hash: every recorded run's hash would
+    # stop matching and get_model would refuse the config.
+    from nemogate.common.llm import safe_config_hash
+
+    plain = AppConfig.model_validate(LITERAL_CONFIG)
+    named = AppConfig.model_validate(
+        {**LITERAL_CONFIG, "sandbox": "contree", "sandboxes": {"contree": {"region": "eu"}}}
+    )
+    assert safe_config_hash(plain) == "8c5a0a1ec16e"
+    assert safe_config_hash(named) == "8c5a0a1ec16e"
+
+
+def test_the_committed_config_names_docker():
+    assert load_config(REPO_ROOT / "config.yaml").sandbox == "docker"

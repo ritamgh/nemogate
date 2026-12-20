@@ -6,6 +6,9 @@ providers:                # per-provider settings, free-form; read by that provi
   token_factory:
     base_url: https://api.tokenfactory.nebius.com/v1   # docs/FACTS.md §2
 
+sandbox: docker           # the registered sandbox backend proof runs on (proof/sandbox.py); `contree` needs the contree extra
+sandboxes: {}             # per-backend settings, free-form; read by that backend only
+
 models:
   helper:
     id: nvidia/Nemotron-3_5-Lightning   # docs/FACTS.md §2, GET /v1/models; chosen over Nano 2026-10-10
