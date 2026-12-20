@@ -1,18 +1,18 @@
 """`get_model(role)`: the only place a model client is built (AGENTS.md rule 1).
 
 Not live (default): a deterministic `StubChatModel`; no network, no spend.
-Live (`NEMOGATE_LIVE=1`): a `ChatOpenAI` on Chat Completions against Token Factory, with a
-callback that reserves the call's estimated cost (refusing past the cap) before each request and
-settles it at the real usage afterwards. SDK retries are off, so every HTTP request is one
-reserve; a retry made above the model starts a new call and is reserved again.
+Live (`NEMOGATE_LIVE=1`): the factory registered (common/providers.py) under the config's
+`provider` name builds the model. A provider attaches `SpendHandler`, a callback that reserves the
+call's estimated cost (refusing past the cap) before each request and settles it at the real usage
+afterwards. A provider keeps client retries off, so every HTTP request is one reserve; a retry
+made above the model starts a new call and is reserved again.
 """
 
 import hashlib
 import json
 import logging
 import math
-import os
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -20,19 +20,23 @@ import httpx
 from langchain_core.callbacks import BaseCallbackHandler, CallbackManagerForLLMRun
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
-from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult, LLMResult
-from langchain_core.runnables import Runnable
-from langchain_openai import ChatOpenAI
+from langchain_core.outputs import ChatGeneration, ChatResult, LLMResult
 from pydantic import PrivateAttr
 
-from nemogate.common.env import REPO_ROOT, is_live, repo_config_path, require_env
+from nemogate.common.env import REPO_ROOT, is_live, repo_config_path
+from nemogate.common.providers import (
+    ProviderSettings,
+    ProviderUnavailableError,
+    UnknownProviderError,
+    get_provider,
+    register_provider,
+)
 from nemogate.common.spend import admit, append_spend, cost_usd
 from nemogate.schemas.config import AppConfig, ModelConfig, load_config
 from nemogate.schemas.enums import Role
 
 logger = logging.getLogger(__name__)
 
-API_KEY_ENV = "NEBIUS_API_KEY"
 RESERVE_OUTPUT_TOKENS = 4096  # output tokens reserved per call, before the real usage is known
 CHARS_PER_TOKEN = 3  # deliberately low (real text is ~4): over-estimating the input is safe
 
@@ -90,7 +94,7 @@ def _message_chars(message: BaseMessage) -> int:
     if isinstance(message, AIMessage):
         for call in message.tool_calls:
             chars += len(call["name"]) + len(json.dumps(call["args"], default=str))
-        # ChatOpenAI sends these too, as the raw (unparsed) arguments string.
+        # A client sends these too, as the raw (unparsed) arguments string.
         for bad in message.invalid_tool_calls:
             chars += len(bad["name"] or "") + len(bad["args"] or "")
     return chars
@@ -175,106 +179,8 @@ class SpendHandler(BaseCallbackHandler):
         return None
 
 
-# safe_config.response_format -> the name ChatOpenAI.with_structured_output calls that method
-_METHOD_FOR_RESPONSE_FORMAT = {"json_schema": "json_schema", "json_object": "json_mode"}
-
-
-class _TokenFactoryChat(ChatOpenAI):
-    """ChatOpenAI that never lets the API key out through a provider error message, and always
-    sends the safe config's thinking switch and structured-output method."""
-
-    _thinking: bool = PrivateAttr()
-    _structured_method: str = PrivateAttr()
-
-    def with_structured_output(
-        self, schema: Any = None, *, method: Any = None, **kwargs: Any
-    ) -> Runnable:
-        # The base class defaults to function_calling, and a caller can ask for json_mode, which
-        # Super answers with prose (docs/FACTS.md decision log). Only the safe config's method goes.
-        configured = _METHOD_FOR_RESPONSE_FORMAT[self._structured_method]
-        if method is not None and method != configured:
-            raise ValueError(
-                f"with_structured_output(method={method!r}) conflicts with the safe config's "
-                f"{self._structured_method!r} ({configured!r}); omit method to use it"
-            )
-        return super().with_structured_output(schema, method=configured, **kwargs)
-
-    def _get_request_payload(self, *args: Any, **kwargs: Any) -> dict:
-        # Every call path builds its request here. A bound extra_body replaces the default one
-        # wholesale, so the switch is merged in last, and the safe config wins over the caller.
-        payload = super()._get_request_payload(*args, **kwargs)
-        extra = dict(payload.get("extra_body") or {})
-        # A response_format in either place reaches the wire (extra_body overrides the field), and
-        # only the safe config's type may go. A request that sets none (chat, tools) is fine.
-        for sent in (payload.get("response_format"), extra.get("response_format")):
-            if sent is None:
-                continue
-            # A pydantic class here is turned into a json_schema format by the SDK.
-            kind = sent.get("type") if isinstance(sent, dict) else "json_schema"
-            if kind != self._structured_method:
-                raise ValueError(
-                    f"response_format type {kind!r} conflicts with the safe config's "
-                    f"{self._structured_method!r}; only the configured one may be sent"
-                )
-        template = {**(extra.get("chat_template_kwargs") or {}), "enable_thinking": self._thinking}
-        payload["extra_body"] = {**extra, "chat_template_kwargs": template}
-        return payload
-
-    def _redacted(self, exc: Exception) -> RuntimeError | None:
-        key = self.openai_api_key.get_secret_value() if self.openai_api_key else ""
-        text = f"{exc!s} {exc!r}"
-        if not key or key not in text:
-            return None
-        return RuntimeError(f"{type(exc).__name__}: {str(exc).replace(key, '***')}")
-
-    # Each override catches, then raises *after* the except block so the new error carries no
-    # __context__ (the original exception, with the key in it, is dropped).
-
-    def _generate(self, *args: Any, **kwargs: Any) -> ChatResult:
-        safe = None
-        try:
-            return super()._generate(*args, **kwargs)
-        except Exception as exc:
-            safe = self._redacted(exc)
-            if safe is None:
-                raise
-        raise safe from None
-
-    async def _agenerate(self, *args: Any, **kwargs: Any) -> ChatResult:
-        safe = None
-        try:
-            return await super()._agenerate(*args, **kwargs)
-        except Exception as exc:
-            safe = self._redacted(exc)
-            if safe is None:
-                raise
-        raise safe from None
-
-    def _stream(self, *args: Any, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
-        safe = None
-        try:
-            yield from super()._stream(*args, **kwargs)
-        except Exception as exc:
-            safe = self._redacted(exc)
-            if safe is None:
-                raise
-        if safe is not None:
-            raise safe from None
-
-    async def _astream(self, *args: Any, **kwargs: Any) -> AsyncIterator[ChatGenerationChunk]:
-        safe = None
-        try:
-            async for chunk in super()._astream(*args, **kwargs):
-                yield chunk
-        except Exception as exc:
-            safe = self._redacted(exc)
-            if safe is None:
-                raise
-        if safe is not None:
-            raise safe from None
-
-
-def _require(value: Any, field: str, role: Role) -> Any:
+def require_value(value: Any, field: str, role: Role) -> Any:
+    """`value`, or a ConfigError naming `field`: a live call needs every config value it reads."""
     if value is None:
         raise ConfigError(f"config.yaml has no {field} for role {role.value}; a live call needs it")
     return value
@@ -309,6 +215,14 @@ def safe_config_hash(config: AppConfig) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
+def _stub_provider(role: Role, settings: ProviderSettings) -> BaseChatModel:
+    return StubChatModel(role=role.value)
+
+
+# The only built-in provider; every other one is an adapter package's entry point.
+register_provider("stub", _stub_provider)
+
+
 def get_model(
     role: Role | str,
     *,
@@ -317,7 +231,7 @@ def get_model(
     http_client: httpx.Client | None = None,
     http_async_client: httpx.AsyncClient | None = None,
 ) -> BaseChatModel:
-    """Return the chat model for `role`: a stub unless NEMOGATE_LIVE=1.
+    """Return the chat model for `role`: a stub unless NEMOGATE_LIVE=1, else the configured one.
 
     `http_client` / `http_async_client` exist only so tests can route the live path through an
     httpx MockTransport.
@@ -335,45 +249,30 @@ def get_model(
         raise ValueError(
             "stub_responses given while NEMOGATE_LIVE=1: a test meant for the stub must never spend"
         )
-    require_env(API_KEY_ENV)
     config = load_config(config_path or repo_config_path(REPO_ROOT))
     model_cfg = config.models[role]
-    _require(model_cfg.id, "id", role)
-    _require(model_cfg.input_usd_per_mtok, "input_usd_per_mtok", role)
-    _require(model_cfg.output_usd_per_mtok, "output_usd_per_mtok", role)
-    base_url = _require(config.token_factory.base_url, "token_factory.base_url", role)
+    require_value(model_cfg.id, "id", role)
+    require_value(model_cfg.input_usd_per_mtok, "input_usd_per_mtok", role)
+    require_value(model_cfg.output_usd_per_mtok, "output_usd_per_mtok", role)
     safe = config.safe_config
-    response_format = _require(safe.response_format, "safe_config.response_format", role)
-    thinking = _require(safe.thinking, "safe_config.thinking", role)
-    stored_hash = _require(safe.hash, "safe_config.hash", role)
+    require_value(safe.response_format, "safe_config.response_format", role)
+    require_value(safe.thinking, "safe_config.thinking", role)
+    stored_hash = require_value(safe.hash, "safe_config.hash", role)
     current_hash = safe_config_hash(config)
     if stored_hash != current_hash:
         raise ConfigError(
             f"config.yaml safe_config.hash is {stored_hash} but the safe config and sampling "
             f"hash to {current_hash}; update the hash with the settings"
         )
-
-    kwargs: dict[str, Any] = {}
-    if model_cfg.temperature is not None:
-        kwargs["temperature"] = model_cfg.temperature
-    if model_cfg.top_p is not None:
-        kwargs["top_p"] = model_cfg.top_p
-    if http_client is not None:
-        kwargs["http_client"] = http_client
-    if http_async_client is not None:
-        kwargs["http_async_client"] = http_async_client
-    model = _TokenFactoryChat(
-        model=model_cfg.id,
-        base_url=base_url,
-        api_key=os.environ[API_KEY_ENV],
-        use_responses_api=False,
-        stream_usage=True,
-        timeout=120,
-        max_retries=0,  # one HTTP request per reserve; the SDK must not resend on its own
-        callbacks=[SpendHandler(role, model_cfg, config)],
-        **kwargs,
+    try:
+        factory = get_provider(config.provider)
+    except (UnknownProviderError, ProviderUnavailableError) as exc:
+        raise ConfigError(f"config.yaml provider: {exc}") from None
+    settings = ProviderSettings(
+        config=config,
+        model=model_cfg,
+        options=dict(config.providers.get(config.provider, {})),
+        http_client=http_client,
+        http_async_client=http_async_client,
     )
-    # Thinking is on by default on Token Factory (docs/FACTS.md section 2); always send the switch.
-    model._thinking = thinking
-    model._structured_method = response_format
-    return model
+    return factory(role, settings)

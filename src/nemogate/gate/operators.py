@@ -18,8 +18,6 @@ from collections.abc import Callable
 from typing import Any
 
 from langchain_core.exceptions import OutputParserException
-from langchain_openai.chat_models.base import OpenAIRefusalError
-from openai import ContentFilterFinishReasonError, LengthFinishReasonError
 from pydantic import BaseModel, ValidationError
 
 from nemogate.gate.text import message_text
@@ -176,26 +174,25 @@ def _chosen(text: str, numbers: list[int]) -> list[tuple[int, int, int]]:
     return [(n, *spans[n - 1]) for n in sorted(picked, reverse=True)]
 
 
-# How a structured reply fails to parse. Live (json_schema through the OpenAI SDK's parse): a reply
-# that is not valid JSON for the schema raises pydantic's ValidationError, one cut off at the
-# length limit LengthFinishReasonError (reproduced offline with
-# openai.lib._parsing._completions.parse_chat_completion, FACTS §6). The stub returns None.
-# langchain_openai's json_schema parser (`_oai_structured_outputs_parser`) raises
-# OpenAIRefusalError on a refusal and a plain ValueError on an empty reply (found by A reviewing
-# #55); that ValueError is matched by its message only, so no other ValueError is swallowed.
-# Nothing broader is caught: a spend cap, a missing key or a transport error must propagate.
-_UNPARSED = (
-    ValidationError,
-    OutputParserException,
-    LengthFinishReasonError,
-    ContentFilterFinishReasonError,
-    OpenAIRefusalError,
-)
+# How a structured reply fails to parse. Live (json_schema through a chat client's SDK parse): a
+# reply that is not valid JSON for the schema raises pydantic's ValidationError, one cut off at
+# the length limit or stopped by a content filter raises that SDK's finish-reason error
+# (reproduced offline with the SDK's completion parser, FACTS §6). The stub returns None.
+# The client library's json_schema parser raises a refusal error on a refusal and a plain
+# ValueError on an empty reply (found by A reviewing #55); that ValueError is matched by its
+# message only, so no other ValueError is swallowed. The core imports no client library, so the
+# SDK's errors are matched by class name: any class in the exception's MRO whose name ends in
+# FinishReasonError or RefusalError. Nothing broader is caught: a spend cap, a missing key or a
+# transport error must propagate.
+_UNPARSED = (ValidationError, OutputParserException)
+_UNPARSED_NAME_ENDINGS = ("FinishReasonError", "RefusalError")
 _EMPTY_STRUCTURED = "Structured Output response does not have a 'parsed' field"
 
 
 def _unparsed(exc: Exception) -> bool:
     if isinstance(exc, _UNPARSED):
+        return True
+    if any(c.__name__.endswith(_UNPARSED_NAME_ENDINGS) for c in type(exc).__mro__):
         return True
     return type(exc) is ValueError and str(exc).startswith(_EMPTY_STRUCTURED)
 

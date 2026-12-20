@@ -1,14 +1,14 @@
 """Token Factory calls that are not chat completions: the served model list.
 
-The key comes from the environment the way `common/env.py` loads it, and is never printed.
+The key comes from the environment the way `nemogate.common.env` loads it, and is never printed.
 """
 
 import os
 
 import httpx
 
+from nemogate.adapters.token_factory.chat import API_KEY_ENV
 from nemogate.common.env import is_live, require_env
-from nemogate.common.llm import API_KEY_ENV
 
 
 def list_model_ids(base_url: str, *, client: httpx.Client | None = None) -> list[str]:

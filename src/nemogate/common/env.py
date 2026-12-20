@@ -95,8 +95,8 @@ def load_dotenv(path: Path | None = None) -> None:
 def require_env(*names: str) -> None:
     """Raise MissingEnvError naming every variable that is unset or whitespace-only.
 
-    contree-sdk builds without error when a variable is unset and sends the variable's name as
-    the credential (docs/FACTS.md §9), so callers check first.
+    A client can build without error when a variable is unset and send the variable's name as the
+    credential (docs/FACTS.md §9), so callers check first.
     """
     load_dotenv()
     missing = [name for name in names if not os.environ.get(name, "").strip()]

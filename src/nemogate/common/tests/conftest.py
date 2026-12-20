@@ -33,7 +33,8 @@ def spend_log(tmp_path) -> Path:
 def write_config(path: Path, **overrides) -> Path:
     """A tmp config with simple literal prices: sut 1.00/3.00, helper 0.50/2.00, planner 2/6."""
     cfg = {
-        "token_factory": {"base_url": "https://tf.example.invalid/v1"},
+        "provider": "token_factory",
+        "providers": {"token_factory": {"base_url": "https://tf.example.invalid/v1"}},
         "models": {
             "helper": {
                 "id": "m-helper",

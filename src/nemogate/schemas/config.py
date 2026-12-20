@@ -1,7 +1,7 @@
 """The repo-root `config.yaml`: model ids, prices, temperatures, safe config and budget."""
 
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -11,11 +11,6 @@ from nemogate.schemas.enums import STRICT, NonEmptyStr, Role
 NonNegativeFinite = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 Temperature = Annotated[float, Field(ge=0, le=2, allow_inf_nan=False)]
 TopP = Annotated[float, Field(gt=0, le=1, allow_inf_nan=False)]
-
-
-class TokenFactoryConfig(BaseModel):
-    model_config = STRICT
-    base_url: NonEmptyStr | None = None
 
 
 class ModelConfig(BaseModel):
@@ -43,7 +38,8 @@ class BudgetConfig(BaseModel):
 
 class AppConfig(BaseModel):
     model_config = STRICT
-    token_factory: TokenFactoryConfig
+    provider: NonEmptyStr  # required: which registered model provider get_model uses when live
+    providers: dict[NonEmptyStr, dict[str, Any]] = Field(default_factory=dict)  # name -> settings
     models: dict[Role, ModelConfig]
     safe_config: SafeConfig
     budget: BudgetConfig

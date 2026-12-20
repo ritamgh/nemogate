@@ -32,7 +32,10 @@ def test_committed_config_yaml_loads():
     assert config.models[Role.sut].id == "nvidia/nemotron-3-super-120b-a12b"
     assert config.models[Role.planner].id == "nvidia/Nemotron-3-Ultra-550b-a55b"
     assert config.models[Role.planner].output_usd_per_mtok == 3.0
-    assert config.token_factory.base_url == "https://api.tokenfactory.nebius.com/v1"
+    assert config.provider == "token_factory"
+    assert config.providers["token_factory"] == {
+        "base_url": "https://api.tokenfactory.nebius.com/v1"
+    }
     # The C0 safe config (docs/FACTS.md §6): Super fails json_object; thinking off for every role.
     assert config.safe_config.response_format == "json_schema"
     assert config.safe_config.thinking is False
@@ -146,8 +149,8 @@ def test_top_p_accepts_none_and_values_up_to_one(good):
 
 BLANKABLE = pytest.mark.parametrize(
     "path",
-    [("models", "sut", "id"), ("token_factory", "base_url"), ("safe_config", "hash")],
-    ids=["model_id", "base_url", "safe_config_hash"],
+    [("models", "sut", "id"), ("safe_config", "hash")],
+    ids=["model_id", "safe_config_hash"],
 )
 
 
@@ -173,3 +176,44 @@ def test_blank_config_strings_are_rejected(path, blank):
 def test_config_strings_may_still_be_null(path):
     # Breaks if None stops being allowed: values stay null until the spike fills them.
     AppConfig.model_validate(_with_value(path, None))
+
+
+@pytest.mark.parametrize("blank", ["", " ", None], ids=["empty", "space", "null"])
+def test_blank_provider_name_is_rejected(blank):
+    # Breaks if `provider` goes back to plain `str` or becomes nullable: get_model would look up
+    # a blank name and fail with a confusing registry error.
+    with pytest.raises(ValidationError):
+        AppConfig.model_validate(_with_value(("provider",), blank))
+
+
+def test_config_without_provider_is_rejected_naming_the_field():
+    # Breaks if `provider` gets a default again (it used to be "stub"): a live run whose config
+    # forgot `provider` would then silently build the fake model instead of failing.
+    data = _committed_config_data()
+    del data["provider"]
+    with pytest.raises(ValidationError, match="provider"):
+        AppConfig.model_validate(data)
+
+
+def test_config_with_explicit_stub_provider_and_no_providers_is_valid():
+    # Breaks if the stub stops being selectable by name, or `providers` becomes required.
+    data = _committed_config_data()
+    data["provider"] = "stub"
+    del data["providers"]
+    config = AppConfig.model_validate(data)
+    assert config.provider == "stub"
+    assert config.providers == {}
+
+
+def test_config_names_no_vendor_in_its_schema_fields():
+    # Breaks if a vendor block (e.g. a `token_factory` section) is added back to AppConfig: the
+    # schema must stay provider-neutral, vendor settings live under `providers`.
+    assert set(AppConfig.model_fields) == {
+        "provider",
+        "providers",
+        "models",
+        "safe_config",
+        "budget",
+    }
+    with pytest.raises(ValidationError):
+        AppConfig.model_validate({**_committed_config_data(), "token_factory": {"base_url": "x"}})

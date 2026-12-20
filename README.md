@@ -14,7 +14,23 @@ A user tells the planner agent "don't touch `migrations/`". The planner delegate
 
 The guard is a Deep Agents middleware that reads your rules from a YAML file. Before a tool runs it checks the call against every rule and, if one is broken, returns the rule's text as the tool result and never runs the tool. Each time the main agent hands work to a subagent, it adds the rule text to the task description. It makes no model calls and needs no sandbox.
 
-**Install.** `pip install nemogate` is not published yet. From a checkout run `pip install .` (Python 3.11 to 3.13 are tested; `requires-python` is `>=3.11`), or build the wheel with `uv build --wheel` and install the file in `dist/`. That installs the guard alone. `pip install ".[proof]"` adds the sandbox SDK and the checkpoint store for the forked-run proof. `pip install ".[repair]"` adds nothing today: `repair` has no extra dependencies, and the extra exists so the install line stays stable.
+**Install.** `pip install nemogate` is not published yet. From a checkout run `pip install .` (Python 3.11 to 3.13 are tested; `requires-python` is `>=3.11`), or build the wheel with `uv build --wheel` and install the file in `dist/`. That installs the guard alone: it names no model vendor and imports no vendor package. Extras add the rest:
+
+| Install | Adds | Use it for |
+| --- | --- | --- |
+| `pip install .` (core) | Deep Agents, LangChain, LangGraph, pydantic, PyYAML, httpx | The guard, the rules file, the oracle, the stub model. The quickstart below runs on this alone |
+| `pip install ".[nebius]"` | `openai`, `langchain-openai`, and the `token_factory` model provider (`src/nemogate/adapters/token_factory/`) | Live runs against Nebius Token Factory |
+| `pip install ".[proof]"` | The sandbox SDK and the checkpoint store | The forked-run proof |
+| `pip install ".[repair]"` | Nothing today: `repair` has no extra dependencies, and the extra exists so the install line stays stable | The repair agent |
+
+**Model providers.** `get_model(role)` is the only place a model is built. Offline it returns the stub. With `NEMOGATE_LIVE=1` it reads `provider` in `config.yaml` and builds the model with the factory registered under that name; the settings for it sit under `providers.<name>`. `stub` is built in, and an adapter package adds its own through the `nemogate.providers` entry-point group. To use another provider, change `provider` and `providers`; no code changes.
+
+```yaml
+provider: token_factory
+providers:
+  token_factory:
+    base_url: https://api.tokenfactory.nebius.com/v1
+```
 
 **Rules.** `rules.yaml` is one rule: an id, the sentence the agent is told, and one check.
 
@@ -233,7 +249,7 @@ user message ──▶ planner ──task──▶ coder / reviewer ──reply�
 
 ## Running it
 
-The offline commands (`uv sync`, `uv run pytest`, `uv run python -m nemogate.proof.audit examples`) are under "Check it without a key" above. Live runs need `NEBIUS_API_KEY` and `NEBIUS_PROJECT_ID` in `.env` (see `.env.example`; never commit it) and an explicit opt-in:
+The offline commands (`uv sync`, `uv run pytest`, `uv run python -m nemogate.proof.audit examples`) are under "Check it without a key" above. Live runs need the `nebius` extra (`uv sync` installs it), `NEBIUS_API_KEY` and `NEBIUS_PROJECT_ID` in `.env` (see `.env.example`; never commit it) and an explicit opt-in:
 
 ```bash
 uv run python -m nemogate.proof.budget --bucket kill_gate --arms natural mutated \
@@ -252,7 +268,8 @@ The core packages are under `src/nemogate/`. The other top-level folders are `re
 | Folder | What |
 | --- | --- |
 | `src/nemogate/schemas/` | The shared formats: ledger, trace events, run config and record, app config |
-| `src/nemogate/common/` | `get_model(role)`, the spend log and cap, `.env` loading |
+| `src/nemogate/common/` | `get_model(role)`, the model provider registry, the spend log and cap, `.env` loading |
+| `src/nemogate/adapters/` | Vendor code, one folder per provider (`token_factory`, the `nebius` extra). The core never imports it |
 | `src/nemogate/ledger/`, `oracle/`, `gate/` | The rules, the deterministic checks, the middleware |
 | `src/nemogate/proof/` | The runner, the filesystem diff, the budget check |
 | `src/nemogate/repair/` | The repair agent: the closed fix menu, the patch writer, accept or reject |

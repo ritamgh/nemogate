@@ -2,7 +2,7 @@
 
 The map for agents starting a session. Rules: `AGENTS.md`. Plan: `docs/SPEC.md`. Verified library facts: `docs/FACTS.md`. Detail per area: `docs/areas/`, read only the one you work in.
 
-NemoGate tests whether rules survive handoffs between agents in a Deep Agents system, proves any loss with forked runs in Nebius Sandboxes (Contree), and writes the patch that stops it. It also ships a drop-in rule guard (`Guard`) that blocks rule-breaking tool calls. Models are NVIDIA Nemotron through Nebius Token Factory, only through `get_model(role)`.
+NemoGate tests whether rules survive handoffs between agents in a Deep Agents system, proves any loss with forked runs in Nebius Sandboxes (Contree), and writes the patch that stops it. It also ships a drop-in rule guard (`Guard`) that blocks rule-breaking tool calls. Models are NVIDIA Nemotron through Nebius Token Factory, only through `get_model(role)`, which resolves the config's `provider` through a registry.
 
 ## Status (2026-11-26)
 
@@ -12,7 +12,7 @@ Branch `ritgh/guard` (not yet merged to main): the core became an installable pa
 
 | Path | What |
 | --- | --- |
-| `src/nemogate/` | The package: `common` (get_model, spend cap, env), `schemas` (frozen formats), `ledger`, `oracle`, `gate`, `proof` (runner, forks, stats, audit; was the top-level replay folder), `repair`. Imports are `from nemogate.X`. |
+| `src/nemogate/` | The package: `common` (get_model, provider registry, spend cap, env), `adapters` (vendor code: `token_factory`), `schemas` (frozen formats), `ledger`, `oracle`, `gate`, `proof` (runner, forks, stats, audit; was the top-level replay folder), `repair`. Imports are `from nemogate.X`. |
 | `refapp/`, `preflight/`, `report/` | Reference app and tasks (test data), serving and cost probes, results page. Not in the wheel. |
 | `examples/`, `tests/`, `scripts/` | Guard examples and saved runs, third-party guard test, install and spike scripts |
 | `docs/` | `SPEC.md`, `FACTS.md`, `submission/`, `areas/` |
@@ -24,10 +24,10 @@ The gitignored runs folder holds run output; `results/` is committed.
 ## Commands
 
 ```
-uv sync                                   # core plus dev group (proof and repair extras)
+uv sync                                   # core plus dev group (nebius, proof, repair extras)
 uv run pytest -q                          # stub model, offline; 8 known failures in report/
 uv run ruff check . && uv run ruff format --check .
-bash scripts/fresh_venv_check.sh          # wheel in a fresh venv, README quickstart runs
+bash scripts/fresh_venv_check.sh          # wheel in a fresh venv: core-only leg, nebius leg, quickstart runs
 uv run python -m nemogate.proof.audit examples   # re-score saved runs offline
 uv run python -m nemogate.proof.budget --help    # run count before any sweep
 NEMOGATE_LIVE=1 uv run python -m nemogate.proof.runner --help   # spends credit
@@ -51,6 +51,8 @@ uv run python -m report.site --help       # results page
 - Owners: A (ritgh) edits any folder since 2026-11-23; B reviews after the fact, so a PR lists changes to `ledger`, `oracle`, `gate`, `repair`, `schemas`, `config.yaml` and the signatures of `evaluate`, `run`, `make_middleware`.
 - Generality check (AGENTS.md rule 5) before a commit that touches pipeline code; its folder list uses `src/nemogate`.
 - Tests: stub model only; never `NEMOGATE_LIVE=1` in tests or workers. Branches `ritgh/<component>`. No AI attribution in commits.
+- Vendor-free core: everything under `src/nemogate/` except `adapters/` and `proof/` imports no vendor SDK and names no vendor (`tests/test_core_is_vendor_free.py`, CI step "Core names no vendor"). One allowed token: field `contree_image` in `schemas/run.py`, deferred to slice S8 (abstract `proof`).
+- Providers: `get_model(role)` uses `common/providers.py` (built-in `stub`, entry-point group `nemogate.providers`, `register_provider(name, factory)`). Config has `provider` (required) and `providers.<name>`. Vendor code goes in `src/nemogate/adapters/token_factory/`; its packages are the `nebius` extra. `tests/test_two_providers.py` runs one guarded flow on two providers. Detail: `docs/areas/guard.md`.
 - Python `>=3.11`; no backslash inside f-string expressions (3.11).
 - `ruff` excludes `docs/` and sets `py312`, line length 100; `refapp/ruff.toml` makes the seed's `app` first-party.
 
