@@ -35,7 +35,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, TypeVar
 
 from deepagents.backends.protocol import ExecuteResponse, FileDownloadResponse, FileUploadResponse
 from deepagents.backends.sandbox import BaseSandbox
@@ -82,12 +82,22 @@ class _Done:
     hung: bool = False  # the client passed its deadline and was killed
 
 
+_T = TypeVar("_T")
+
+
 def _text(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+_DAEMON_DOWN = (
+    "Cannot connect to the Docker daemon",  # Docker 29 over TCP, and older clients
+    "docker daemon running",
+    "failed to connect to the docker API",  # Docker 29 over a unix socket (FACTS 15)
+)
+
+
 def _daemon_down(message: str) -> bool:
-    return "Cannot connect to the Docker daemon" in message or "docker daemon running" in message
+    return any(text in message for text in _DAEMON_DOWN)
 
 
 def _message(done: _Done) -> str:
@@ -191,9 +201,9 @@ def _limit(timeout: int | None) -> int:
     return max(1, int(timeout)) if timeout else DEFAULT_TIMEOUT_S
 
 
-def _from_thread[T](
-    loop: asyncio.AbstractEventLoop, make: Callable[[], Coroutine[Any, Any, T]], sync: str
-) -> T:
+def _from_thread(
+    loop: asyncio.AbstractEventLoop, make: Callable[[], Coroutine[Any, Any, _T]], sync: str
+) -> _T:
     """Run an async method from a worker thread (a graph run with `invoke` calls sync hooks
     there). On the loop's own thread it would wait for itself, so that is an error."""
     try:
@@ -825,6 +835,19 @@ async def gc(
         else:
             report.failed.append(GcItem(item.kind, item.id, message))
 
+    def owner_verdict(owner: str) -> tuple[str, bool]:
+        """Whether the process named by an owner label is gone (so its leftovers may go)."""
+        name, _, pid = owner.rpartition(":")
+        if not owner:
+            return f"no {LABEL_OWNER} label (unlabelled)", False
+        if not pid.isdigit():
+            return f"owner label {owner!r} is unreadable", False
+        if name != host:
+            return f"owner {owner} is on another host", False
+        if alive(int(pid)):
+            return f"owner process {pid} is still running", False
+        return f"owner process {pid} is gone", True
+
     def decide(item: GcItem, goes: bool) -> bool:
         if not goes:
             report.kept.append(item)
@@ -844,17 +867,7 @@ async def gc(
         if not parts:
             continue
         container, owner = parts[0], parts[1] if len(parts) > 1 else ""
-        name, _, pid = owner.rpartition(":")
-        if not owner:
-            reason, goes = f"no {LABEL_OWNER} label (unlabelled)", False
-        elif not pid.isdigit():
-            reason, goes = f"owner label {owner!r} is unreadable", False
-        elif name != host:
-            reason, goes = f"owner {owner} is on another host", False
-        elif alive(int(pid)):
-            reason, goes = f"owner process {pid} is still running", False
-        else:
-            reason, goes = f"owner process {pid} is gone", True
+        reason, goes = owner_verdict(owner)
         item = GcItem("container", container, reason)
         if decide(item, goes):
             doomed.append(item)
@@ -879,16 +892,20 @@ async def gc(
         labels = (info.get("Config") or {}).get("Labels") or {}
         made = _created(info)
         known = {image, info.get("Id")}
+        owner_reason, owner_gone = owner_verdict(labels.get(LABEL_OWNER, ""))
         if LABEL_OWNER not in labels:
-            reason, goes = f"no {LABEL_OWNER} label (unlabelled)", False
+            reason, goes = owner_reason, False
         elif known & keep:
             reason, goes = "referenced by a recorded run", False
         elif made is None:
             reason, goes = "its creation time is unreadable", False
         elif made > cutoff:
             reason, goes = f"younger than {older_than / 3600:g}h", False
+        elif not owner_gone:
+            # a live run's checkpoints reach boundaries.json only when it finishes
+            reason, goes = owner_reason, False
         else:
-            reason, goes = f"unreferenced, {(now() - made) / 3600:.1f}h old", True
+            reason, goes = f"unreferenced, {(now() - made) / 3600:.1f}h old, {owner_reason}", True
         item = GcItem("image", image, reason)
         if decide(item, goes):
             doomed.append(item)

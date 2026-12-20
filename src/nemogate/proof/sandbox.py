@@ -16,7 +16,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from importlib import metadata
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from deepagents.backends.protocol import SandboxBackendProtocol
 
@@ -173,6 +173,9 @@ def get_sandbox(name: str) -> SandboxFactory:
     )
 
 
+_T = TypeVar("_T")
+
+
 def _retrieve(task: asyncio.Future) -> None:
     # Reading the outcome stops asyncio logging "exception was never retrieved" for a
     # command whose caller has already gone.
@@ -180,7 +183,7 @@ def _retrieve(task: asyncio.Future) -> None:
         task.exception()
 
 
-async def shielded[T](lock: asyncio.Lock, coro: Awaitable[T]) -> T:
+async def shielded(lock: asyncio.Lock, coro: Awaitable[_T]) -> _T:
     """Await `coro` holding `lock`, as its own task, so a cancelled caller cannot cut it short.
 
     deepagents wraps some tools (grep, glob) in `asyncio.wait_for`. When it fires, the
@@ -190,7 +193,7 @@ async def shielded[T](lock: asyncio.Lock, coro: Awaitable[T]) -> T:
     cancellation.
     """
 
-    async def locked() -> T:
+    async def locked() -> _T:
         async with lock:
             return await coro
 

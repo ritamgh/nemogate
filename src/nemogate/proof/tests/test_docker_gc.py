@@ -17,7 +17,9 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from nemogate.proof import docker as docker_module
-from nemogate.proof.docker import gc, main
+from nemogate.proof.docker import _Done, _fail, gc, main
+from nemogate.proof.runner import _stops_the_sweep
+from nemogate.proof.sandbox import SandboxUnavailableError
 
 from .docker_support import docker_ready, labelled, remove_labelled
 from .fake_docker import FakeDocker, Reply
@@ -39,7 +41,7 @@ def created(hours_ago: float) -> str:
 
 
 OLD_FREE, OLD_BASE, OLD_PRE, OLD_POST, OLD_FINAL = (sha(c) for c in "12345")
-YOUNG, UNLABELLED = sha("6"), sha("7")
+YOUNG, UNLABELLED, LIVE_OWNED, FOREIGN, GARBLED = (sha(c) for c in "6789a")
 ALIVE, DEAD, OTHER_HOST = 4242, 4343, 4444
 
 IMAGES = {  # id -> (hours old, labels)
@@ -50,6 +52,11 @@ IMAGES = {  # id -> (hours old, labels)
     OLD_FINAL: (48, {"nemogate.owner": f"{HOST}:{DEAD}"}),
     YOUNG: (1, {"nemogate.owner": f"{HOST}:{DEAD}"}),
     UNLABELLED: (480, {"maintainer": "someone else"}),  # the listing filter let it through
+    # old and unreferenced, but its run may still be going: checkpoints reach boundaries.json
+    # only when a run finishes
+    LIVE_OWNED: (48, {"nemogate.owner": f"{HOST}:{ALIVE}"}),
+    FOREIGN: (48, {"nemogate.owner": f"another-host:{DEAD}"}),
+    GARBLED: (48, {"nemogate.owner": "garbled"}),
 }
 CONTAINERS = {  # id -> owner label
     cid("a"): f"{HOST}:{DEAD}",
@@ -137,6 +144,21 @@ def test_an_image_a_recorded_run_names_is_kept_and_so_is_one_that_is_too_young(f
     assert "younger" in kept[YOUNG]
 
 
+def test_an_old_unreferenced_image_whose_owner_may_still_run_is_kept(fake, tmp_path):
+    # Breaks if image gc skips the owner check that container gc has: a live run's checkpoints
+    # are in no boundaries.json yet, so a 48h-old image it still needs would be removed under
+    # it. A dead owner (OLD_FREE) is still selected; another host's or an unreadable owner is
+    # kept, as for containers.
+    report = run_gc(write_runs(tmp_path / "runs"), dry_run=False)
+
+    kept = {item.id: item.reason for item in report.kept}
+    assert "still running" in kept[LIVE_OWNED]
+    assert "another host" in kept[FOREIGN]
+    assert "unreadable" in kept[GARBLED]
+    assert [item.id for item in report.images] == [OLD_FREE]
+    assert removals(fake)[1:] == [["image", "rm", OLD_FREE]]
+
+
 def test_an_image_without_the_owner_label_is_never_touched_even_if_it_is_listed(fake, tmp_path):
     # Breaks if gc trusts the listing filter alone: an image whose own config lacks
     # nemogate.owner (someone else's, 480 hours old and unreferenced) must be left alone.
@@ -170,6 +192,32 @@ def test_every_listing_filters_on_the_owner_label_and_a_sweep_narrows_it(fake, t
     assert all("label=nemogate.owner" in call for call in wide)
     assert all("label=nemogate.sweep=tok" in call for call in narrow)
     assert all("--no-trunc" in call for call in listings)
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        # Docker 29.9.2, `DOCKER_HOST=unix:///nonexistent.sock docker version` (FACTS 15)
+        "failed to connect to the docker API at unix:///nonexistent.sock; check if the path is "
+        "correct and if the daemon is running: dial unix /nonexistent.sock: connect: no such "
+        "file or directory",
+        # Docker 29.9.2, `DOCKER_HOST=tcp://127.0.0.1:1 docker version` (FACTS 15)
+        "Cannot connect to the Docker daemon at tcp://127.0.0.1:1. Is the docker daemon running?",
+    ],
+)
+def test_a_lost_daemon_is_unavailable_in_both_failure_texts_of_this_client(stderr):
+    # Breaks if `_daemon_down` knows only the older "Cannot connect" text: on Docker 29 a unix
+    # socket outage then raises a plain SandboxError and the sweep goes on failing run by run.
+    assert docker_module._daemon_down(stderr)
+    with pytest.raises(SandboxUnavailableError) as raised:
+        _fail(_Done(1, b"", stderr.encode(), False), "exec")
+    assert _stops_the_sweep(raised.value)
+
+
+def test_a_failure_that_only_mentions_the_daemon_in_passing_is_not_an_outage():
+    # Breaks if the match is so loose that an ordinary refusal stops the whole sweep.
+    assert not docker_module._daemon_down("Error response from daemon: No such container: abc")
+    assert not docker_module._daemon_down("exec: no such file or directory")
 
 
 def test_a_removal_that_docker_refuses_is_reported_and_the_rest_still_go(fake, tmp_path):
