@@ -986,6 +986,15 @@ delegations to the same agent are not told apart; planner delegations here are s
   `nemogate.sandboxes`, `adapters/contree`): it loads `.env` and checks `NEBIUS_API_KEY` and
   `NEBIUS_PROJECT_ID` before building the SDK client. An unknown name raises
   `UnknownSandboxError`, which lists the registered ones.
+- Docker containers (sessions and the disposable `run_on` ones) are hardened by default, because
+  the agent inside is untrusted: `--pids-limit 512`, `--cap-drop ALL`, `--security-opt
+  no-new-privileges`, `--memory 2g`, `--cpus 2`, plus `--network none`. Override them in
+  `config.sandboxes.docker`: `pids_limit` (int), `memory` (`512m`, `4g`), `cpus`, `cap_drop` (a
+  list of capability names to drop; `[]` drops none, `[NET_RAW]` drops only that one) and
+  `no_new_privileges` (bool). An override replaces its default. Cost: root in the container
+  cannot `chown` to another user, and a command that leaves the pids limit full (sleepers
+  filling it) makes the clean-up `docker exec` fail, so that call raises `SandboxError`
+  (FACTS 15).
 - Docker leaves images behind on purpose: a session's checkpoints are committed images, and a
   fork resumes from one. Each carries the `nemogate.owner` (`host:pid`) and `nemogate.sweep`
   labels. `python -m nemogate.proof.docker gc [--runs-dir DIR ...] [--older-than 24h]

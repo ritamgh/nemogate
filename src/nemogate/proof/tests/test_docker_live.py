@@ -295,3 +295,75 @@ def test_run_on_cleans_up_when_the_caller_is_cancelled(sweep):
         assert labelled("container", sweep) == []
 
     run_on_docker(sweep, body)
+
+
+def test_a_session_and_a_run_on_container_start_with_no_capabilities_and_no_new_privileges(sweep):
+    # Breaks if the hardening flags are not applied by the daemon (a capability left in the
+    # effective set, or setuid binaries able to gain privileges): the kernel's own view in
+    # /proc/self/status is the proof, not the argv. Both container paths are checked.
+    probe = "grep -E '^(CapEff|NoNewPrivs):' /proc/self/status"
+    expected = "CapEff:\t0000000000000000\nNoNewPrivs:\t1\n"
+
+    async def body(sandbox, base):
+        session = await sandbox.session(base)
+        assert (await session.run(probe)).stdout == expected
+        assert (await sandbox.run_on(base, probe)).stdout == expected
+        await session.aclose()
+
+    run_on_docker(sweep, body)
+
+
+def test_a_fork_bomb_is_stopped_by_the_pids_limit_and_the_session_stays_usable(sweep):
+    # Breaks if `--pids-limit` is missing: all 200 sleepers would start (and a real bomb would
+    # stall the host). With a limit of 64 fewer than 64 processes can exist at once. The script
+    # kills and reaps its own sleepers, so the clean-up exec has room to start afterwards.
+    count = (
+        'python -c "import subprocess as s\n'
+        "ps = []\n"
+        "try:\n"
+        "    for _ in range(200): ps.append(s.Popen(['sleep', '30']))\n"
+        "except OSError: pass\n"
+        "print(len(ps))\n"
+        "for p in ps: p.kill()\n"
+        'for p in ps: p.wait()"'
+    )
+
+    async def body(sandbox, base):
+        session = await sandbox.session(base)
+        alive = int((await session.run(count)).stdout.strip())
+        assert 20 < alive <= 64
+        assert (await session.run("echo after")).stdout == "after\n"
+        await session.aclose()
+
+    run_on_docker(sweep, body, pids_limit=64)
+
+
+def test_a_command_that_leaves_the_pids_limit_full_ends_the_session_with_an_error(sweep):
+    # Pins the cost of the limit (FACTS 15): sleepers that fill it leave no room for the
+    # clean-up `docker exec`, so the command's own result is replaced by a SandboxError, loud and
+    # not a hang, and `aclose` still removes the container.
+    fill = "for i in $(seq 200); do sleep 30 & done 2>/dev/null; echo done"
+
+    async def body(sandbox, base):
+        session = await sandbox.session(base)
+        with pytest.raises(SandboxError, match="process clean-up"):
+            await session.run(fill)
+        await session.aclose()
+        assert labelled("container", sweep) == []
+
+    run_on_docker(sweep, body, pids_limit=64)
+
+
+def test_a_command_that_fills_memory_is_killed_by_the_memory_cap(sweep):
+    # Breaks if `--memory` is not applied: the 600 MB allocation would succeed instead of being
+    # OOM-killed (exit 137) under a 64m cap.
+    fill = 'python -c "x = bytearray(600 * 1024 * 1024); print(len(x))"'
+
+    async def body(sandbox, base):
+        session = await sandbox.session(base)
+        result = await session.run(fill)
+        assert result.exit_code == 137
+        assert "629145600" not in result.stdout
+        await session.aclose()
+
+    run_on_docker(sweep, body, memory="64m")

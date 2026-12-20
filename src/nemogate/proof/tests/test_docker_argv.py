@@ -99,6 +99,62 @@ def test_memory_and_cpus_come_from_the_options(fake):
         assert call[call.index("--cpus") + 1] == "1.5"
 
 
+def _flag_values(call: list[str], flag: str) -> list[str]:
+    return [call[i + 1] for i, word in enumerate(call) if word == flag]
+
+
+def test_every_container_gets_the_hardening_defaults(fake):
+    # Breaks if a session or a `run_on` container starts without the pids limit, the capability
+    # drop, no-new-privileges or the memory and cpu caps: an agent steered by prompt injection
+    # could then fork-bomb or fill the memory of the host.
+    async def body(box, base):
+        await box.session(base)
+        await box.run_on(base, "true")
+
+    go(body)
+    (run,), (create,) = fake.named("run"), fake.named("create")
+    for call in (run, create):
+        assert _flag_values(call, "--pids-limit") == ["512"]
+        assert _flag_values(call, "--cap-drop") == ["ALL"]
+        assert _flag_values(call, "--security-opt") == ["no-new-privileges"]
+        assert _flag_values(call, "--memory") == ["2g"]
+        assert _flag_values(call, "--cpus") == ["2"]
+
+
+def test_the_hardening_options_replace_the_defaults(fake):
+    # Breaks if an override is appended to a default instead of replacing it (two `--pids-limit`
+    # flags, the first one winning), or if an option is read but not applied.
+    async def body(box, base):
+        await box.session(base)
+        await box.run_on(base, "true")
+
+    go(
+        body,
+        pids_limit=64,
+        memory="256m",
+        cpus=0.5,
+        cap_drop=["NET_RAW", "MKNOD"],
+        no_new_privileges=False,
+    )
+    for call in (*fake.named("run"), *fake.named("create")):
+        assert _flag_values(call, "--pids-limit") == ["64"]
+        assert _flag_values(call, "--memory") == ["256m"]
+        assert _flag_values(call, "--cpus") == ["0.5"]
+        assert _flag_values(call, "--cap-drop") == ["NET_RAW", "MKNOD"]
+        assert "--security-opt" not in call
+
+
+def test_an_empty_cap_drop_list_drops_nothing(fake):
+    # Breaks if `cap_drop: []` falls back to the default: a user who must keep every capability
+    # (an image that needs them) could not say so.
+    async def body(box, base):
+        await box.session(base)
+
+    go(body, cap_drop=[])
+    (run,) = fake.named("run")
+    assert "--cap-drop" not in run
+
+
 def test_an_unknown_option_is_refused(fake):
     # Breaks if a typo in `sandboxes.docker` is ignored: the limit the user asked for would
     # silently not apply.
@@ -108,7 +164,20 @@ def test_an_unknown_option_is_refused(fake):
 
 @pytest.mark.parametrize(
     "options",
-    [{"memory": "lots"}, {"memory": "-1g"}, {"cpus": "many"}, {"cpus": "0"}, {"sweep": "a b"}],
+    [
+        {"memory": "lots"},
+        {"memory": "-1g"},
+        {"cpus": "many"},
+        {"cpus": "0"},
+        {"sweep": "a b"},
+        {"pids_limit": 0},
+        {"pids_limit": "many"},
+        {"pids_limit": True},
+        {"cap_drop": "ALL"},
+        {"cap_drop": ["ALL; rm"]},
+        {"cap_drop": [""]},
+        {"no_new_privileges": "no"},
+    ],
 )
 def test_a_malformed_limit_or_sweep_token_is_refused_at_construction(options):
     # Breaks if a bad value reaches the CLI: `--memory lots` would fail on the first session of
