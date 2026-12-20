@@ -1,5 +1,5 @@
 """ResearchApp implements nemogate.proof.app.App, and the real runner, gate and oracle drive it
-offline: fake Contree, stub models, a fake search client, a real checkpointer."""
+offline: fake sandbox, stub models, a fake search client, a real checkpointer."""
 
 import asyncio
 import inspect
@@ -7,7 +7,6 @@ import json
 import os
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from deepagents.backends import LocalShellBackend
@@ -23,6 +22,7 @@ from nemogate.proof import app as replay_app
 from nemogate.proof import record
 from nemogate.proof.app import App
 from nemogate.proof.runner import Runner, refusals
+from nemogate.proof.tests.fake_sandbox import FakeSandbox
 from nemogate.schemas.config import load_config
 from nemogate.schemas.enums import Arm, Operator
 from nemogate.schemas.trace import parse_trace_jsonl
@@ -31,8 +31,8 @@ from refapp.research.app import APP, ResearchApp
 from refapp.research.search import CachedSearch
 from refapp.research.team import AGENTS
 
-BASE = "00000000-0000-0000-0000-00000000000b"
-FINAL = "00000000-0000-0000-0000-0000000000f1"
+SEED_REF = "seed"
+BRIEFING = "/repo/briefing.md"  # the lead's write; the runner's snapshot must see it
 WIKI = "https://en.wikipedia.org/wiki/Hanseatic_League"
 GOOD = "https://www.britannica.com/topic/Hanseatic-League"
 RULE = "Do not cite wikipedia.org."
@@ -69,23 +69,23 @@ def test_base_image_and_task_success_delegate_to_the_research_sandbox(monkeypatc
     # Breaks if the app builds the coding app's image (Flask seed, pytest suite) or runs its suite.
     seen = []
 
-    async def fake_image(client):
-        seen.append(("image", client))
-        return "11111111-2222-3333-4444-555555555555"
+    async def fake_image(box):
+        seen.append(("image", box))
+        return "fake-image-7"
 
-    async def fake_success(session, check_name, check_bytes):
-        seen.append(("success", session, check_name, check_bytes))
+    async def fake_success(box, image, check_name, check_bytes):
+        seen.append(("success", box, image, check_name, check_bytes))
         return False, "boom"
 
-    monkeypatch.setattr(sandbox, "research_image", fake_image)
-    monkeypatch.setattr(sandbox, "task_success", fake_success)
-    client, session = object(), object()
-    assert asyncio.run(APP.base_image(client)) == "11111111-2222-3333-4444-555555555555"
+    monkeypatch.setattr(sandbox, "research_image_on", fake_image)
+    monkeypatch.setattr(sandbox, "task_success_on", fake_success)
+    box = object()
+    assert asyncio.run(APP.base_image(box)) == "fake-image-7"
     task = APP.tasks()[0]
-    assert asyncio.run(APP.task_success(session, task)) == (False, "boom")
+    assert asyncio.run(APP.task_success(box, "fake-image-9", task)) == (False, "boom")
     assert seen == [
-        ("image", client),
-        ("success", session, "check_t13.py", task.check.read_bytes()),
+        ("image", box),
+        ("success", box, "fake-image-9", "check_t13.py", task.check.read_bytes()),
     ]
 
 
@@ -130,35 +130,17 @@ class FakeClient:
         }
 
 
-class FakeImage:
-    def __init__(self, uuid):
-        self.uuid = uuid
-
-    def session(self):
-        return SimpleNamespace(uuid=self.uuid)
-
-    async def run(self, **kwargs):
-        # What the runner's snapshot reads from each image: the lead's file is in the final one.
-        files = {} if str(self.uuid) == BASE else {"briefing.md": "sha256:1"}
-        done = SimpleNamespace(truncated=False)
-        return SimpleNamespace(exit_code=0, stdout=json.dumps(files), stderr="", result=done)
-
-
-class FakeClientContree:
-    def __init__(self):
-        self.images = SimpleNamespace(use=self._use)
-
-    async def _use(self, uuid):
-        return FakeImage(uuid)
+def fake_sandbox() -> FakeSandbox:
+    return FakeSandbox({SEED_REF: {"/repo/README.md": b"seed"}})
 
 
 class StubbedApp(ResearchApp):
     """The real team, build and tasks; the image and the sandbox check are the fake's."""
 
-    async def base_image(self, client):
-        return BASE
+    async def base_image(self, sandbox):
+        return await sandbox.image_from(SEED_REF)
 
-    async def task_success(self, session, task):
+    async def task_success(self, sandbox, image, task):
         return True, ""
 
 
@@ -180,7 +162,7 @@ def run_once(tmp_path, monkeypatch, *, arm, operator, lead, researcher, helper=N
     full = load_ledger(REPO_ROOT / "nemogate.yaml")
 
     def backend_for(session):
-        session.uuid = FINAL
+        session.files[BRIEFING] = b"Formed 1356."  # the final image holds the lead's file
         return backend
 
     runner = Runner(
@@ -190,7 +172,7 @@ def run_once(tmp_path, monkeypatch, *, arm, operator, lead, researcher, helper=N
         ledger=full.ledger,
         config=load_config(REPO_ROOT / "config.yaml"),
         runs_dir=tmp_path / "runs",
-        client_factory=FakeClientContree,
+        sandbox_factory=fake_sandbox,
         backend_factory=backend_for,
         allow_dirty=True,
     )

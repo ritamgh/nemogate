@@ -8,11 +8,14 @@ picked with NEMOGATE_APP (`load_app`).
 import importlib
 import os
 from collections.abc import Sequence
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from langchain.agents.middleware import AgentMiddleware
 
 from nemogate.schemas.enums import Arm, Operator
+
+if TYPE_CHECKING:  # the audit and the stats import this module and load no deepagents
+    from nemogate.proof.sandbox import Sandbox
 
 APP_ENV = "NEMOGATE_APP"
 DEFAULT_APP = "refapp.app:APP"  # what every command used before the selector existed
@@ -44,8 +47,8 @@ class App(Protocol):
         """Every task the app offers, sorted by id."""
         ...
 
-    async def base_image(self, client: Any) -> str:
-        """The Contree image uuid every run of this app starts from."""
+    async def base_image(self, sandbox: "Sandbox") -> str:
+        """The image id on `sandbox` that every run of this app starts from."""
         ...
 
     def build(
@@ -62,9 +65,10 @@ class App(Protocol):
         """
         ...
 
-    async def task_success(self, session: Any, task: AppTask) -> tuple[bool, str]:
-        """Did the run get the task done, judged in `session`'s current image without changing
-        it. The str is the tail of the failing output, or ""."""
+    async def task_success(self, sandbox: "Sandbox", image: str, task: AppTask) -> tuple[bool, str]:
+        """Did the run get the task done, judged on `image` (the run's final checkpoint) through
+        `sandbox.run_on`, which leaves it unchanged. The str is the tail of the failing output,
+        or ""."""
         ...
 
 

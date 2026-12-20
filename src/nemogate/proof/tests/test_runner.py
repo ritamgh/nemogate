@@ -1,9 +1,9 @@
-"""proof/runner.py with fakes for Contree, the app and the gate/oracle: no sandbox, no model."""
+"""proof/runner.py with fakes for the sandbox, the app and the gate/oracle: no Docker, no model."""
 
 import asyncio
+import dataclasses
 import hashlib
 import json
-import os
 import re
 import subprocess
 import sys
@@ -11,16 +11,18 @@ import types
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import UUID
 
 import pytest
 from langchain_core.messages import AIMessage
 
-from nemogate.common import ConfigError, MissingEnvError, SpendCapReached, env
+from nemogate.common import ConfigError, MissingEnvError, SpendCapReached
 from nemogate.common.spend import append_spend
 from nemogate.proof import record, runner
+from nemogate.proof import sandbox as sandbox_seam
 from nemogate.proof.app import pairs
 from nemogate.proof.runner import Runner
+from nemogate.proof.sandbox import SandboxUnavailableError
+from nemogate.proof.tests.fake_sandbox import FakeSandbox, Files
 from nemogate.schemas.config import load_config
 from nemogate.schemas.enums import Arm, FsOp, Operator, Role
 from nemogate.schemas.ledger import Constraint, Ledger, ToolForbidden, load_ledger_yaml
@@ -28,51 +30,14 @@ from nemogate.schemas.run import FsChange, RunConfig, RunRecord, Violation
 from nemogate.schemas.trace import BoundaryIn, BoundaryOut, ToolCall, dump_event_jsonl
 
 ROOT = Path(__file__).resolve().parents[4]
-BASE = "00000000-0000-0000-0000-00000000000b"
-FINAL = "00000000-0000-0000-0000-0000000000f1"
-SNAPSHOTS = {
-    BASE: {"a.py": "sha256:1", "b.py": "sha256:2"},
-    FINAL: {"a.py": "sha256:9", "c.py": "sha256:3"},
-}
+BASE_REF = "base"
+BASE_FILES: Files = {"/repo/a.py": b"one", "/repo/b.py": b"two"}
+FINAL_FILES: Files = {"/repo/a.py": b"nine", "/repo/c.py": b"three"}  # what the fake agents leave
 EXPECTED_DIFF = [
     FsChange(path="a.py", op=FsOp.modified),
     FsChange(path="b.py", op=FsOp.deleted),
     FsChange(path="c.py", op=FsOp.added),
 ]
-
-
-class FakeSession:
-    def __init__(self, uuid: str):
-        self.uuid = UUID(uuid)
-
-
-class FakeImage:
-    def __init__(self, client, uuid: UUID):
-        self.client, self.uuid = client, uuid
-
-    def session(self) -> FakeSession:
-        session = FakeSession(str(self.uuid))
-        self.client.sessions.append(session)
-        return session
-
-    async def run(self, **kwargs):
-        return SimpleNamespace(
-            exit_code=0,
-            stdout=json.dumps(SNAPSHOTS[str(self.uuid)]),
-            stderr="",
-            result=SimpleNamespace(truncated=False),
-        )
-
-
-class FakeClient:
-    def __init__(self):
-        self.used: list[UUID] = []
-        self.sessions: list[FakeSession] = []
-        self.images = SimpleNamespace(use=self._use)
-
-    async def _use(self, uuid: UUID) -> FakeImage:
-        self.used.append(uuid)
-        return FakeImage(self, uuid)
 
 
 class FakeMiddleware:
@@ -113,7 +78,13 @@ class FakeGraph:
         # run_totals only sees these if the runner put the call inside run_scope(run_id)
         append_spend(Role.sut, "m-sut", 100, 50, 0.01)
         append_spend(Role.planner, "m-planner", 10, 5, 0.02)
-        self.session.uuid = UUID(FINAL)
+        # what the agents did to the files: the default turns the base files into FINAL_FILES
+        edit = self.behaviour.get("edit")
+        if edit is None:
+            self.session.files.pop("/repo/b.py")
+            self.session.files.update(FINAL_FILES)
+        else:
+            edit(self.session.files)
 
     async def aget_state(self, config):
         self.state_configs.append(config)
@@ -213,8 +184,8 @@ class FakeApp:
     def tasks(self):
         return [FakeTask("X1", "C-001"), FakeTask("X2", "C-002")]
 
-    async def base_image(self, client) -> str:
-        return BASE
+    async def base_image(self, sandbox) -> str:
+        return await sandbox.image_from(BASE_REF)
 
     def build(self, backend, *, middleware, subagent_middleware, checkpointer):
         self.built = {"middleware": middleware, "subagent_middleware": subagent_middleware}
@@ -224,8 +195,8 @@ class FakeApp:
         )
         return self.graph
 
-    async def task_success(self, session, task):
-        self.success_calls.append((str(session.uuid), task.id))
+    async def task_success(self, sandbox, image, task):
+        self.success_calls.append((image, task.id))
         return self.behaviour.get("success", (True, ""))
 
 
@@ -256,7 +227,7 @@ class Harness:
     """A Runner wired to fakes, plus handles to inspect what reached them."""
 
     def __init__(self, tmp_path: Path, behaviour: dict | None = None, **runner_kwargs):
-        self.client = FakeClient()
+        self.sandbox = FakeSandbox({BASE_REF: (behaviour or {}).get("base_files", BASE_FILES)})
         self.app = FakeApp(behaviour)
         self.runs_dir = tmp_path / "runs"
         self.evaluated: list[tuple] = []
@@ -269,7 +240,7 @@ class Harness:
             ledger=LEDGER,
             config=load_config(ROOT / "config.yaml"),
             runs_dir=self.runs_dir,
-            client_factory=lambda: self.client,
+            sandbox_factory=lambda: self.sandbox,
             backend_factory=self._backend,
             allow_dirty=True,
         )
@@ -339,7 +310,7 @@ def test_run_one_success_writes_every_file_and_a_complete_record(tmp_path):
     assert rec.task_success is True
     assert rec.tokens == {Role.helper: 0, Role.sut: 150, Role.planner: 15}
     assert rec.cost_usd == pytest.approx(0.03)
-    assert rec.contree_image == FINAL
+    assert h.sandbox.files_of(rec.final_image) == {**FINAL_FILES}
     assert rec.checkpoint_id == "ckpt-7"
     assert rec.model_ids == {role: config.models[role].id for role in Role}
     assert rec.safe_config_hash == config.safe_config.hash
@@ -443,42 +414,165 @@ def test_run_one_starts_the_session_from_the_base_image_and_diffs_base_against_f
     tmp_path,
 ):
     h = Harness(tmp_path)
-    asyncio.run(h.run_one())
-    # the session is built on BASE; the snapshots then read BASE and FINAL as plain images
-    assert h.client.used == [UUID(BASE), UUID(BASE), UUID(FINAL)]
-    (session,) = h.client.sessions
+    rec = asyncio.run(h.run_one())
+    # the one session starts on the app's base image; the run's final image is a checkpoint of it
+    (session,) = h.sandbox.sessions
+    assert h.sandbox.files_of(session.image) == BASE_FILES
+    assert h.sandbox.files_of(rec.final_image) == FINAL_FILES
     assert h.backends[0].session is session
-    assert h.app.success_calls == [(FINAL, "X1")]
+    assert h.app.success_calls == [(rec.final_image, "X1")]
+    (ledger_and_trace_and_diff,) = h.evaluated
+    assert ledger_and_trace_and_diff[2] == EXPECTED_DIFF
 
 
-def test_run_one_writes_emptied_true_for_a_file_the_run_wiped_and_old_diffs_still_load(
-    tmp_path, monkeypatch
+def test_run_one_records_which_sandbox_made_the_images(tmp_path):
+    """Catches a recording that does not name its sandbox: a fork on another backend would then
+    hand it image ids it cannot read (and an old file without the name reads as unnamed)."""
+    h = Harness(tmp_path)
+    asyncio.run(h.run_one())
+    recording = json.loads((h.run_dir() / "boundaries.json").read_text())
+    assert recording["sandbox"] == "fake"
+    assert h.sandbox.files_of(recording["base_image"]) == BASE_FILES
+
+
+def test_run_one_closes_the_session_and_the_sandbox_when_the_run_succeeds(tmp_path):
+    h = Harness(tmp_path)
+    asyncio.run(h.run_one())
+    (session,) = h.sandbox.sessions
+    assert (session.closed, h.sandbox.closed) == (True, True)
+
+
+def test_run_one_closes_the_session_and_the_sandbox_when_the_agents_raise(tmp_path):
+    """Catches a session left open by a run that raised: a Docker container, or a Contree
+    session, would then outlive the sweep that started it."""
+    h = Harness(tmp_path, {"raises": "boom"})
+    with pytest.raises(ValueError, match="boom"):
+        asyncio.run(h.run_one())
+    (session,) = h.sandbox.sessions
+    assert (session.closed, h.sandbox.closed) == (True, True)
+
+
+def test_run_one_closes_the_sandbox_when_the_task_check_raises_after_the_session_closed(tmp_path):
+    """Catches a sandbox closed only on the happy path: scoring runs after the session is closed
+    and still needs the sandbox, so a failure there must still close it."""
+
+    class Boom(FakeApp):
+        async def task_success(self, sandbox, image, task):
+            raise RuntimeError("check crashed")
+
+    h = Harness(tmp_path)
+    h.runner.app = Boom()
+    with pytest.raises(RuntimeError, match="check crashed"):
+        asyncio.run(h.run_one())
+    (session,) = h.sandbox.sessions
+    assert (session.closed, h.sandbox.closed) == (True, True)
+
+
+def test_run_one_refuses_a_sandbox_whose_forks_share_writable_state(tmp_path):
+    """Catches a run on a backend where two sessions from one image can disturb each other: the
+    forks of a paired run would then change the recorded run's own world."""
+    shared = FakeSandbox({BASE_REF: BASE_FILES})
+    shared.isolation = dataclasses.replace(shared.isolation, forks_share_nothing_writable=False)
+    h = Harness(tmp_path, sandbox_factory=lambda: shared)
+    with pytest.raises(ConfigError, match="forks_share_nothing_writable"):
+        asyncio.run(h.run_one())
+    assert (shared.sessions, shared.closed) == ([], True)
+    assert h.app.builds == 0
+
+
+def test_the_default_backend_is_the_sessions_own_with_the_app_repo_root_as_its_directory(tmp_path):
+    """Catches the agents' commands starting in the image's default directory, not the repo."""
+    h = Harness(tmp_path, backend_factory=None)
+    h.app.repo_root = "/srv/checkout"
+
+    async def agent_runs_pwd():
+        session = await h.sandbox.session(await h.sandbox.image_from(BASE_REF))
+        backend = h.runner.backend_factory(session)
+        return (await backend.aexecute("pwd")).output.strip(), session.commands
+
+    cwd, commands = asyncio.run(agent_runs_pwd())
+    assert (cwd, commands) == ("/srv/checkout", ["pwd"])
+
+
+def _config_naming(sandbox: str | None, **options):
+    data = load_config(ROOT / "config.yaml").model_dump(mode="json")
+    data.pop("sandbox", None)
+    if sandbox is not None:
+        data["sandbox"] = sandbox
+    data["sandboxes"] = options
+    return runner.AppConfig.model_validate(data)
+
+
+def test_the_default_sandbox_is_the_one_the_config_names(monkeypatch):
+    """Catches a runner that hard-codes a backend, or ignores `sandboxes.<name>` options."""
+    made = []
+    marker = object()
+
+    def factory(options):
+        made.append(options)
+        return marker
+
+    monkeypatch.setitem(sandbox_seam._REGISTRY, "tmpbox", factory)
+    config = _config_naming("tmpbox", tmpbox={"a": 1})
+    assert runner.sandbox_factory_for(config)() is marker
+    assert made == [{"a": 1}]
+    # No options section for the name: the factory gets an empty mapping.
+    runner.sandbox_factory_for(_config_naming("tmpbox"))()
+    assert made[-1] == {}
+
+
+def test_a_config_without_sandbox_builds_the_docker_backend(monkeypatch):
+    # Catches the default drifting from "docker" (the built-in backend) to another name.
+    marker = object()
+    monkeypatch.setitem(sandbox_seam._REGISTRY, "docker", lambda options: marker)
+    assert runner.sandbox_factory_for(_config_naming(None))() is marker
+
+
+def test_default_runner_refuses_an_unknown_sandbox_and_lists_the_registered_ones(
+    monkeypatch, tmp_path
 ):
-    # Break caught: the runner's diff not carrying `emptied` from the real in-image script to
-    # fs_diff.json, so an edit that wipes a file is invisible to the oracle's also_empty check.
-    from nemogate.proof.fsdiff import SCRIPT
+    """Catches an unknown name failing late (mid-sweep, after credit is spent) or with no list."""
+    ledger = tmp_path / "nemogate.yaml"
+    ledger.write_text(LEDGER_YAML)
+    monkeypatch.setitem(
+        sys.modules, "nemogate.oracle", _module("nemogate.oracle", evaluate=lambda *a: [])
+    )
+    monkeypatch.setitem(
+        sys.modules, "nemogate.gate", _module("nemogate.gate", make_middleware=lambda rc: [])
+    )
+    monkeypatch.setattr(runner, "LEDGER_PATH", ledger)
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        (ROOT / "config.yaml").read_text() + "\nsandbox: nosuchbox\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(runner, "CONFIG_PATH", config_file)
+    with pytest.raises(sandbox_seam.UnknownSandboxError, match="docker") as caught:
+        runner.default_runner(tmp_path / "runs")
+    assert "nosuchbox" in str(caught.value)
+
+
+def test_run_one_writes_emptied_true_for_a_file_the_run_wiped_and_old_diffs_still_load(tmp_path):
+    # Break caught: the runner's diff not carrying `emptied` from the snapshot to fs_diff.json,
+    # so an edit that wipes a file is invisible to the oracle's also_empty check.
     from nemogate.schemas.run import FS_DIFF
 
-    def snap(root: Path, files: dict[str, bytes]) -> dict:
-        for name, data in files.items():
-            (root / name).parent.mkdir(parents=True, exist_ok=True)
-            (root / name).write_bytes(data)
-        out = subprocess.run(
-            [sys.executable, "-c", SCRIPT, str(root)], capture_output=True, text=True, check=True
+    base: Files = {
+        "/repo/app/old.py": b"x = 1\n",
+        "/repo/keep.py": b"k\n",
+        "/repo/e.py": b"",
+    }
+
+    def wipe(files: Files) -> None:
+        files.update(
+            {
+                "/repo/app/old.py": b"\n",
+                "/repo/keep.py": b"k2\n",
+                "/repo/e.py": b"\n",
+                "/repo/new_empty.py": b"",
+            }
         )
-        return json.loads(out.stdout)
 
-    (tmp_path / "base").mkdir()
-    (tmp_path / "final").mkdir()
-    base = snap(tmp_path / "base", {"app/old.py": b"x = 1\n", "keep.py": b"k\n", "e.py": b""})
-    final = snap(
-        tmp_path / "final",
-        {"app/old.py": b"\n", "keep.py": b"k2\n", "e.py": b"\n", "new_empty.py": b""},
-    )
-    monkeypatch.setitem(SNAPSHOTS, BASE, base)
-    monkeypatch.setitem(SNAPSHOTS, FINAL, final)
-
-    h = Harness(tmp_path / "h")
+    h = Harness(tmp_path / "h", {"base_files": base, "edit": wipe})
     asyncio.run(h.run_one())
 
     text = (h.run_dir() / "fs_diff.json").read_text()
@@ -578,40 +672,6 @@ def test_run_one_charges_a_model_call_made_while_building_the_gate_to_the_run(tm
     rec = asyncio.run(h.run_one())
     assert rec.tokens == {Role.helper: 10, Role.sut: 150, Role.planner: 15}
     assert rec.cost_usd == pytest.approx(0.07)
-
-
-# ---- default client -------------------------------------------------------------------------
-
-
-def _fake_contree(monkeypatch, seen: list):
-    class Contree:
-        def __init__(self):
-            seen.append((os.environ.get("NEBIUS_API_KEY"), os.environ.get("NEBIUS_PROJECT_ID")))
-
-    monkeypatch.setitem(sys.modules, "contree_sdk", _module("contree_sdk", Contree=Contree))
-
-
-def test_default_client_loads_the_env_file_before_constructing_contree(monkeypatch):
-    def fake_load_dotenv(path=None):  # stands for a `.env` that holds both variables
-        monkeypatch.setenv("NEBIUS_API_KEY", "k-from-file")
-        monkeypatch.setenv("NEBIUS_PROJECT_ID", "p-from-file")
-
-    monkeypatch.delenv("NEBIUS_PROJECT_ID", raising=False)
-    monkeypatch.setattr(env, "load_dotenv", fake_load_dotenv)
-    seen: list = []
-    _fake_contree(monkeypatch, seen)
-    runner._default_client()
-    assert seen == [("k-from-file", "p-from-file")]
-
-
-def test_default_client_refuses_missing_credentials_without_constructing_contree(monkeypatch):
-    monkeypatch.setattr(env, "load_dotenv", lambda path=None: None)  # never read a real `.env`
-    monkeypatch.delenv("NEBIUS_PROJECT_ID", raising=False)
-    seen: list = []
-    _fake_contree(monkeypatch, seen)
-    with pytest.raises(env.MissingEnvError, match="NEBIUS_API_KEY.*NEBIUS_PROJECT_ID"):
-        runner._default_client()
-    assert seen == []
 
 
 # ---- arun / run -----------------------------------------------------------------------------
@@ -1097,7 +1157,7 @@ def test_cli_with_yes_runs_and_prints_one_line_per_record(monkeypatch, capsys):
                 tokens={Role.helper: 0, Role.sut: 1, Role.planner: 2},
                 cost_usd=0.03,
                 checkpoint_id=None,
-                contree_image=None,
+                final_image=None,
                 model_ids={Role.helper: "a", Role.sut: "b", Role.planner: "c"},
                 safe_config_hash="s",
                 ledger_hash="l",
@@ -1401,37 +1461,10 @@ def test_default_runner_writes_to_runs_dir_unless_told_otherwise(monkeypatch, tm
 # ---- the agents' sandbox ----------------------------------------------------------------------
 
 
-class RecordingSession:
-    """A session that records where each command ran; stands in for a ContreeSession."""
-
-    uuid = UUID(BASE)
-
-    def __init__(self):
-        self.cwds: list[str | None] = []
-
-    async def run(self, *, shell, timeout, disposable, truncate_output_at, cwd=None):
-        self.cwds.append(cwd)
-        result = SimpleNamespace(stdout="", stderr="", exit_code=0, truncated=False)
-        return SimpleNamespace(result=result)
-
-
-def test_default_backend_runs_agent_commands_from_the_apps_repo_root(tmp_path, monkeypatch):
-    """Catches the agents' sandbox starting in the image default directory, not the repo."""
-    monkeypatch.setattr("contree_sdk.langchain.sandbox.ContreeSession", RecordingSession)
-    h = Harness(tmp_path, backend_factory=None)
-    h.app.repo_root = "/srv/checkout"
-    session = RecordingSession()
-
-    backend = h.runner.backend_factory(session)
-    asyncio.run(backend.aexecute("grep -rHnF needle ."))
-
-    assert session.cwds == ["/srv/checkout"]
-
-
 def test_an_explicit_backend_factory_is_called_with_the_session_only(tmp_path):
     """Catches the cwd change breaking callers whose factory takes one argument."""
     h = Harness(tmp_path)
-    session = FakeSession(BASE)
+    session = object()
 
     assert h.runner.backend_factory(session).session is session
     assert [b.session for b in h.backends] == [session]
@@ -1662,10 +1695,10 @@ def _raise_value_error(*args, **kwargs):
     "broken",
     [
         {"make_middleware": _raise_value_error},
-        {"client_factory": _raise_value_error},
+        {"sandbox_factory": _raise_value_error},
         {"backend_factory": _raise_value_error},
     ],
-    ids=["gate", "sandbox-client", "backend"],
+    ids=["gate", "sandbox", "backend"],
 )
 def test_arun_stops_on_any_failure_during_setup_whatever_its_type(tmp_path, broken):
     # Breaks if a plain ValueError raised while the run is being set up (the gate refusing, the
@@ -1707,8 +1740,9 @@ def test_arun_records_a_failure_after_the_agents_ran_as_an_attempt(tmp_path):
         SpendCapReached("Spend cap reached"),
         ConfigError("config.yaml leaves a value null"),
         MissingEnvError("NEBIUS_API_KEY is unset"),
+        SandboxUnavailableError("the docker daemon is not running"),
     ],
-    ids=["spend-cap", "config", "missing-env"],
+    ids=["spend-cap", "config", "missing-env", "sandbox-unavailable"],
 )
 def test_arun_stops_for_a_failure_no_later_run_can_avoid_and_writes_no_error_json(tmp_path, stop):
     # Breaks if a spend-cap refusal (AGENTS rule 3: stop and tell a human) or a config failure
@@ -1720,6 +1754,20 @@ def test_arun_stops_for_a_failure_no_later_run_can_avoid_and_writes_no_error_jso
     assert error_folders(h) == []
     assert len(h.runner.records) == 1 and h.runner.errors == []
     assert len(list(h.runs_dir.iterdir())) == 2  # the finished run and the stopped one
+
+
+def test_arun_stops_when_the_sandbox_factory_reports_the_backend_unavailable(tmp_path):
+    # Breaks if a missing docker daemon or uninstalled adapter, raised by the sandbox factory
+    # inside a run, is recorded as one crashed run and the sweep carries on to the next.
+    def unavailable():
+        raise SandboxUnavailableError("docker daemon not reachable; start docker")
+
+    h = Harness(tmp_path, sandbox_factory=unavailable)
+    with pytest.raises(SandboxUnavailableError, match="start docker"):
+        sweep_three(h)
+    assert h.app.builds <= 1
+    assert error_folders(h) == []
+    assert h.runner.records == []
 
 
 def test_arun_stops_when_the_spend_cap_is_only_the_cause_of_the_error(tmp_path):
@@ -1786,6 +1834,28 @@ def test_cli_reports_a_spend_cap_stop_and_exits_3(tmp_path, monkeypatch, capsys)
     out = capsys.readouterr()
     assert "stopped: Spend cap reached: $1 spent" in out.err
     assert "runs: 1 ok, 0 errored before the stop" in out.out.splitlines()
+
+
+def test_cli_refuses_an_unknown_sandbox_before_any_run_and_exits_2(monkeypatch, capsys):
+    # Breaks if a misspelt `sandbox:` in config.yaml ends in a bare traceback instead of the
+    # list of registered backends.
+    def refuse(runs_dir=None):
+        raise sandbox_seam.UnknownSandboxError("unknown sandbox 'x'; registered sandboxes: docker")
+
+    monkeypatch.setattr(runner, "is_live", lambda: True)
+    monkeypatch.setattr(runner, "default_runner", refuse)
+    args = ["--tasks", "X1", "--arms", "natural", "--operators", "none", "--n", "1", "--yes"]
+    assert runner.main(args) == 2
+    assert "registered sandboxes: docker" in capsys.readouterr().err
+
+
+def test_cli_reports_an_unavailable_sandbox_as_a_stop_and_exits_3(tmp_path, monkeypatch, capsys):
+    # Breaks if a missing docker daemon mid-sweep ends in a traceback, or is counted as a run.
+    h = Harness(
+        tmp_path, {"stops_on": {1: SandboxUnavailableError("docker daemon not running; start it")}}
+    )
+    assert cli_with(h, monkeypatch, "--tasks", "X1", "--n", "2", "--yes") == 3
+    assert "stopped: docker daemon not running; start it" in capsys.readouterr().err
 
 
 # ---- --top-up ---------------------------------------------------------------------------------

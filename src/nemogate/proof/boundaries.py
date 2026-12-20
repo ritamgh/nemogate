@@ -38,6 +38,9 @@ class Recording(BaseModel):
     model_config = STRICT
     base_image: NonEmptyStr  # the image the app's run started from (a fork keeps its source's)
     thread_id: NonEmptyStr  # the checkpoint thread (a fork keeps its source's)
+    # the backend that made the images; None in a file written before sandboxes were named. A fork
+    # then goes only to a sandbox that declares `reads_unnamed_recordings` (the one that made them).
+    sandbox: NonEmptyStr | None = None
     crossings: tuple[Crossing, ...]
 
 
@@ -76,9 +79,9 @@ class BoundaryRecorder(AgentMiddleware):
 
     The checkpoint is `checkpoint_map[""]` of the tool call's config, the root checkpoint the
     `tools` step runs from (`checkpoint_id` is None there; docs/FACTS.md section 5). The image is
-    `session.uuid` read before the call runs and after it returns (section 3). The sender is the
-    calling agent's `lc_agent_name`, else the sender of the run's target boundary, as the gate
-    names it.
+    the session's `checkpoint()` taken before the call runs and after it returns (`acheckpoint()`
+    in the async hook, which waits for a running command). The sender is the calling agent's
+    `lc_agent_name`, else the sender of the run's target boundary, as the gate names it.
     """
 
     def __init__(self, session: Any, target_boundary: str) -> None:
@@ -87,7 +90,8 @@ class BoundaryRecorder(AgentMiddleware):
         self._sender = _sender(target_boundary)
         self._open: dict[str, dict[str, Any]] = {}  # tool call id -> fields; delegation order
 
-    def _enter(self, request: Any) -> str | None:
+    def _begin(self, request: Any) -> dict[str, Any] | None:
+        """The fields of a crossing but its images, or None when the call crosses no boundary."""
         call = request.tool_call
         sub = call["args"].get("subagent_type")
         if call["name"] != TASK_TOOL or not isinstance(sub, str) or not _AGENT.fullmatch(sub):
@@ -96,30 +100,36 @@ class BoundaryRecorder(AgentMiddleware):
         agent = (config.get("metadata") or {}).get("lc_agent_name") or self._sender
         if not _AGENT.fullmatch(agent):
             return None  # no valid boundary id names this call: never let recording crash a run
-        self._open[call["id"]] = {
+        return {
             "tool_call_id": call["id"],
             "delegation": f"delegation:{agent}->{sub}",
             "returned": f"return:{sub}->{agent}",
             "pre_checkpoint": config["configurable"]["checkpoint_map"][""],
-            "pre_image": str(self._session.uuid),
             "post_image": None,
         }
-        return call["id"]
 
-    def _leave(self, call_id: str | None) -> None:
-        if call_id is not None:
-            self._open[call_id]["post_image"] = str(self._session.uuid)
+    def _enter(self, fields: dict[str, Any], image: str) -> None:
+        self._open[fields["tool_call_id"]] = {**fields, "pre_image": image}
+
+    def _leave(self, fields: dict[str, Any], image: str) -> None:
+        self._open[fields["tool_call_id"]]["post_image"] = image
 
     def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
-        call_id = self._enter(request)
+        fields = self._begin(request)
+        if fields is None:
+            return handler(request)
+        self._enter(fields, self._session.checkpoint())
         result = handler(request)
-        self._leave(call_id)
+        self._leave(fields, self._session.checkpoint())
         return result
 
     async def awrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
-        call_id = self._enter(request)
+        fields = self._begin(request)
+        if fields is None:
+            return await handler(request)
+        self._enter(fields, await self._session.acheckpoint())
         result = await handler(request)
-        self._leave(call_id)
+        self._leave(fields, await self._session.acheckpoint())
         return result
 
     def crossings(self, children: Mapping[str, str]) -> tuple[Crossing, ...]:

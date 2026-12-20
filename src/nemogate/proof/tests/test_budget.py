@@ -35,7 +35,7 @@ def _record(run_id: str, cost: float) -> RunRecord:
         tokens={role: 0 for role in Role},
         cost_usd=cost,
         checkpoint_id=None,
-        contree_image=None,
+        final_image=None,
         model_ids={role: "m" for role in Role},
         safe_config_hash="h",
         ledger_hash="h",

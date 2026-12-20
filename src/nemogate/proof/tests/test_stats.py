@@ -75,7 +75,7 @@ def make_record(
         tokens={role: 0 for role in Role},
         cost_usd=cost,
         checkpoint_id=None,
-        contree_image=None,
+        final_image=None,
         model_ids={Role(role): name for role, name in model_ids.items()},
         **fields,
     )

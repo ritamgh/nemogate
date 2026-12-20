@@ -43,7 +43,7 @@ def put_record(runs, run_id, *, task="X1", arm="natural", operator="none", viola
         tokens={role: 0 for role in Role},
         cost_usd=0.1,
         checkpoint_id=None,
-        contree_image=None,
+        final_image=None,
         **fields,
     )
     folder = runs / run_id

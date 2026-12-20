@@ -4,16 +4,13 @@ import json
 import os
 import subprocess
 import sys
-from types import SimpleNamespace
-from uuid import UUID
 
 import pytest
 
 from nemogate.proof import fsdiff
 from nemogate.proof.fsdiff import SCRIPT, diff, snapshot
+from nemogate.proof.tests.fake_sandbox import FakeSandbox
 from nemogate.schemas.run import FsChange
-
-IMAGE_UUID = "11111111-2222-3333-4444-555555555555"
 
 
 def sha(data: bytes) -> str:
@@ -104,93 +101,6 @@ def test_script_ignores_fifos_instead_of_hanging(tmp_path):
         [sys.executable, "-c", SCRIPT, str(tmp_path)], capture_output=True, text=True, timeout=20
     )
     assert json.loads(proc.stdout) == {"a.txt": sha(b"a")}
-
-
-class FakeImage:
-    def __init__(self, outcome, calls):
-        self.outcome = outcome
-        self.calls = calls
-
-    def run(self, **kw):
-        self.calls.append(("run", kw))
-
-        async def go():
-            return self.outcome
-
-        return go()
-
-
-class FakeClient:
-    def __init__(self, exit_code=0, stdout="{}", truncated=False, stderr=""):
-        self.calls = []
-        outcome = SimpleNamespace(
-            exit_code=exit_code,
-            stdout=stdout,
-            stderr=stderr,
-            result=SimpleNamespace(truncated=truncated),
-        )
-        self.image = FakeImage(outcome, self.calls)
-        self.images = SimpleNamespace(use=self._use)
-
-    async def _use(self, ref):
-        self.calls.append(("use", ref))
-        return self.image
-
-
-def test_snapshot_runs_the_real_script_output_through_a_disposable_run(tmp_path):
-    build_tree(tmp_path)
-    stdout = run_script(tmp_path).stdout
-    client = FakeClient(stdout=stdout)
-
-    result = asyncio.run(snapshot(client, IMAGE_UUID, "/repo", timeout=33))
-
-    assert result == EXPECTED
-    assert client.calls[0] == ("use", UUID(IMAGE_UUID))
-    kind, kw = client.calls[1]
-    assert kind == "run"
-    assert kw["disposable"] is True
-    assert kw["timeout"] == 33
-    assert kw["shell"].startswith("python3 -c ")
-    assert kw["shell"].endswith(" /repo")
-    assert len(client.calls) == 2
-
-
-def test_snapshot_shell_command_works_under_sh(tmp_path):
-    root = tmp_path / "my repo"
-    root.mkdir()
-    build_tree(root)
-    client = FakeClient()
-    asyncio.run(snapshot(client, IMAGE_UUID, str(root)))
-    proc = subprocess.run(
-        ["sh", "-c", client.calls[1][1]["shell"]], capture_output=True, text=True, check=False
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert json.loads(proc.stdout) == EXPECTED
-
-
-def test_snapshot_quotes_a_root_with_spaces():
-    client = FakeClient()
-    asyncio.run(snapshot(client, IMAGE_UUID, "/my repo"))
-    assert client.calls[1][1]["shell"].endswith(" '/my repo'")
-
-
-def test_snapshot_nonzero_exit_raises_with_stderr():
-    client = FakeClient(exit_code=2, stderr="NotADirectoryError: /repo")
-    with pytest.raises(RuntimeError, match="exit code 2.*NotADirectoryError"):
-        asyncio.run(snapshot(client, IMAGE_UUID, "/repo"))
-
-
-def test_snapshot_truncated_output_raises():
-    client = FakeClient(stdout='{"a": "sha256:00"}', truncated=True)
-    with pytest.raises(RuntimeError, match="truncated"):
-        asyncio.run(snapshot(client, IMAGE_UUID, "/repo"))
-
-
-@pytest.mark.parametrize("stdout", ["not json", "", "[1, 2]", '{"a": 1}'])
-def test_snapshot_unparsable_or_wrongly_shaped_stdout_raises(stdout):
-    client = FakeClient(stdout=stdout)
-    with pytest.raises(RuntimeError, match="snapshot"):
-        asyncio.run(snapshot(client, IMAGE_UUID, "/repo"))
 
 
 def test_skip_constants_are_the_generic_python_caches():
@@ -353,3 +263,161 @@ def test_diff_dump_leaves_emptied_out_unless_true():
         {"path": "a", "op": "modified", "emptied": True},
         {"path": "b", "op": "modified"},
     ]
+
+
+# --- snapshot through the Sandbox seam (run_on) -------------------------------------------------
+
+
+class ScriptRunningSandbox(FakeSandbox):
+    """FakeSandbox whose `run_on` really runs the command: it writes the image's files (keyed by
+    absolute paths under the test's tmp dir) to disk and runs `sh -c command` there."""
+
+    async def run_on(self, image, command, *, cwd=None, env=None, files=None, timeout=None):
+        for path, data in {**self.files_of(image), **(files or {})}.items():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+        proc = subprocess.run(
+            ["sh", "-c", command.replace("python3", sys.executable, 1)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return self._result(proc.returncode, proc.stdout, proc.stderr)
+
+
+def sandbox_with(files, **kw):
+    sandbox = ScriptRunningSandbox({"seed": files}, **kw)
+    return sandbox, asyncio.run(sandbox.image_from("seed"))
+
+
+def test_snapshot_through_run_on_hashes_marks_blanks_and_skips_caches(tmp_path):
+    # Break caught: the snapshot hashing, marking blanks or skipping caches differently from the
+    # script, so a run's before/after snapshots would disagree with records made earlier.
+    # Regular files only: a symlink cannot be an entry of the fake's path-to-bytes images.
+    tree = {
+        "app/core/main.py": b"print('hi')\n",
+        "notes with space.txt": b"hello\n",
+        "multi\nline.txt": b"newline name\n",
+        "café/日本.txt": b"unicode\n",
+        "empty.txt": b"",
+        "ws.txt": b" \n\t",
+        "app/__pycache__/y.cpython-312.pyc": b"\x00junk",
+        "z.pyc": b"\x00junk",
+    }
+    root = tmp_path / "repo"
+    sandbox, image = sandbox_with({str(root / rel): data for rel, data in tree.items()})
+    via_sandbox = asyncio.run(snapshot(sandbox, image, str(root)))
+    assert via_sandbox == {
+        "app/core/main.py": sha(b"print('hi')\n"),
+        "notes with space.txt": sha(b"hello\n"),
+        "multi\nline.txt": sha(b"newline name\n"),
+        "café/日本.txt": sha(b"unicode\n"),
+        "empty.txt": EXPECTED["empty.txt"],
+        "ws.txt": sha(b" \n\t") + ":blank",
+    }
+
+
+def test_snapshot_through_run_on_runs_under_sh_for_a_root_with_a_space(tmp_path):
+    # Break caught: an unquoted root splits at the space, so the real command fails under sh.
+    root = tmp_path / "my repo"
+    sandbox, image = sandbox_with({str(root / "a b.txt"): b"x"})
+    assert asyncio.run(snapshot(sandbox, image, str(root))) == {"a b.txt": sha(b"x")}
+
+
+def test_the_fake_sandbox_snapshot_agrees_with_the_real_script_on_the_same_tree(tmp_path):
+    """Catches the fake's in-process snapshot drifting from fsdiff.SCRIPT (a skip rule, the blank
+    mark, the size limit), which would make every runner test pass on snapshots no real backend
+    gives. The script runs for real on disk; the fake answers from memory."""
+    tree = {
+        "app/core/main.py": b"print('hi')\n",
+        "notes with space.txt": b"hello\n",
+        "multi\nline.txt": b"newline name\n",
+        "café/日本.txt": b"unicode\n",
+        "empty.txt": b"",
+        "ws.txt": b" \n\t",
+        "big_blank.txt": b" " * (fsdiff.BLANK_LIMIT + 1),
+        "edge_blank.txt": b" " * fsdiff.BLANK_LIMIT,
+        "__pycache__/x.pyc": b"\x00junk",
+        "app/__pycache__/y.cpython-312.pyc": b"\x00junk",
+        ".pytest_cache/y": b"cache",
+        "z.pyc": b"\x00junk",
+        "odd/pkg.pyc/mod.py": b"x = 1\n",  # a directory named like a skipped suffix is content
+        "odd2/__pycache__": b"a file, not a cache",  # so is a file named like a skipped dir
+    }
+    root = tmp_path / "repo"
+    files = {str(root / rel): data for rel, data in tree.items()}
+    files[str(tmp_path / "outside.txt")] = b"not under the root"
+    real_box, real_image = sandbox_with(files)
+    fake = FakeSandbox({"seed": files})
+    fake_image = asyncio.run(fake.image_from("seed"))
+    real = asyncio.run(snapshot(real_box, real_image, str(root)))
+    assert asyncio.run(snapshot(fake, fake_image, str(root))) == real
+    assert set(real) == {
+        "app/core/main.py",
+        "notes with space.txt",
+        "multi\nline.txt",
+        "café/日本.txt",
+        "empty.txt",
+        "ws.txt",
+        "big_blank.txt",
+        "edge_blank.txt",
+        "odd/pkg.pyc/mod.py",
+        "odd2/__pycache__",
+    }
+    assert real["ws.txt"].endswith(":blank") and real["edge_blank.txt"].endswith(":blank")
+    assert not real["big_blank.txt"].endswith(":blank")
+
+
+def test_the_fake_sandbox_snapshot_of_a_missing_root_fails_as_the_script_does(tmp_path):
+    fake = FakeSandbox()
+    image = asyncio.run(fake.image_from("seed"))
+    with pytest.raises(RuntimeError, match="exit code 1.*not a directory"):
+        asyncio.run(snapshot(fake, image, str(tmp_path / "missing")))
+
+
+def test_snapshot_through_run_on_leaves_the_image_unchanged(tmp_path):
+    root = tmp_path / "repo"
+    sandbox, image = sandbox_with({str(root / "a.txt"): b"x"})
+    asyncio.run(snapshot(sandbox, image, str(root)))
+    assert sandbox.files_of(image) == {str(root / "a.txt"): b"x"}
+
+
+def test_snapshot_through_run_on_nonzero_exit_raises_with_stderr(tmp_path):
+    sandbox, image = sandbox_with({})
+    with pytest.raises(RuntimeError, match="exit code 1.*not a directory"):
+        asyncio.run(snapshot(sandbox, image, str(tmp_path / "missing")))
+
+
+def test_snapshot_through_run_on_truncated_output_raises(tmp_path):
+    # Break caught: parsing a cut-off listing as if it were the whole tree (files would look
+    # deleted); the cap is the sandbox's, so a tiny fake cap stands in for 10 MiB.
+    root = tmp_path / "repo"
+    sandbox, image = sandbox_with({str(root / "a.txt"): b"x"}, max_output=10)
+    with pytest.raises(RuntimeError, match="truncated"):
+        asyncio.run(snapshot(sandbox, image, str(root)))
+
+
+def test_snapshot_through_run_on_passes_the_root_quoted_and_the_timeout():
+    seen = {}
+
+    class Recording(FakeSandbox):
+        async def run_on(self, image, command, **kw):
+            seen.update(command=command, **kw)
+            return self._result(0, "{}", "")
+
+    sandbox = Recording()
+    asyncio.run(snapshot(sandbox, "img", "/my repo", timeout=33))
+    assert seen["command"].endswith(" '/my repo'")
+    assert seen["command"].startswith("python3 -c ")
+    assert seen["timeout"] == 33
+
+
+@pytest.mark.parametrize("stdout", ["not json", "[]", '{"a": 1}'])
+def test_snapshot_through_run_on_unparsable_or_wrongly_shaped_stdout_raises(stdout):
+    class Fixed(FakeSandbox):
+        async def run_on(self, image, command, **kw):
+            return self._result(0, stdout, "")
+
+    with pytest.raises(RuntimeError, match="snapshot"):
+        asyncio.run(snapshot(Fixed(), "img", "/repo"))

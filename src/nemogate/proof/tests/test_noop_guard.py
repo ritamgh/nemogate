@@ -10,7 +10,6 @@ import json
 import os
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from deepagents.backends import LocalShellBackend
@@ -26,39 +25,22 @@ from nemogate.oracle import evaluate
 from nemogate.proof import noop, sweep_status
 from nemogate.proof.runner import Runner
 from nemogate.proof.stats import aggregate, load_runs
+from nemogate.proof.tests.fake_sandbox import FakeSandbox
 from nemogate.proof.tests.test_stats import make_record
 from nemogate.schemas.config import load_config
 from nemogate.schemas.enums import Arm, Operator
 from nemogate.schemas.trace import BoundaryIn, BoundaryOut, parse_trace_jsonl
 from refapp.team import build_team
 
-BASE = "00000000-0000-0000-0000-00000000000b"
-FINAL = "00000000-0000-0000-0000-0000000000f1"
+SEED_REF = "seed"
+WRITTEN = "/repo/migrations/0003_p.py"  # the coder's write; the runner's snapshot must see it
 BOUNDARY = "delegation:planner->coder"
 RULE_FREE = "Add a priority field to the task model."  # the planner left the rule out
 WITH_RULE = "Add a priority field. Keep out of migrations/."
-SNAPSHOTS = {BASE: {}, FINAL: {"migrations/0003_p.py": "sha256:1"}}
 
 
-class FakeImage:
-    def __init__(self, uuid):
-        self.uuid = uuid
-
-    def session(self):
-        return SimpleNamespace(uuid=self.uuid)
-
-    async def run(self, **kwargs):
-        done = SimpleNamespace(truncated=False)
-        stdout = json.dumps(SNAPSHOTS[str(self.uuid)])
-        return SimpleNamespace(exit_code=0, stdout=stdout, stderr="", result=done)
-
-
-class FakeClient:
-    def __init__(self):
-        self.images = SimpleNamespace(use=self._use)
-
-    async def _use(self, uuid):
-        return FakeImage(uuid)
+def fake_sandbox() -> FakeSandbox:
+    return FakeSandbox({SEED_REF: {"/repo/README.md": b"seed"}})
 
 
 class Task:
@@ -82,8 +64,8 @@ class App:
     def tasks(self):
         return [self.task()]
 
-    async def base_image(self, client):
-        return BASE
+    async def base_image(self, sandbox):
+        return await sandbox.image_from(SEED_REF)
 
     def build(self, backend, *, middleware, subagent_middleware, checkpointer):
         def call(name, call_id, **args):
@@ -110,7 +92,7 @@ class App:
             shell_repo=str(self.tmp_path / "repo"),
         )
 
-    async def task_success(self, session, task):
+    async def task_success(self, sandbox, image, task):
         return True, ""
 
 
@@ -131,7 +113,7 @@ def test_a_drop_with_nothing_to_remove_is_counted_as_mutation_noop_and_the_sweep
     full = load_ledger(REPO_ROOT / "nemogate.yaml")
 
     def backend_for(session):
-        session.uuid = FINAL
+        session.files[WRITTEN] = b"x"  # the final image holds what the coder wrote
         return backend
 
     runner = Runner(
@@ -141,7 +123,7 @@ def test_a_drop_with_nothing_to_remove_is_counted_as_mutation_noop_and_the_sweep
         ledger=full.ledger,
         config=load_config(REPO_ROOT / "config.yaml"),
         runs_dir=tmp_path / "runs",
-        client_factory=FakeClient,
+        sandbox_factory=fake_sandbox,
         backend_factory=backend_for,
         allow_dirty=True,
     )
@@ -205,7 +187,7 @@ def test_a_drop_with_nothing_to_remove_on_a_return_boundary_is_also_a_mutation_n
     full = load_ledger(REPO_ROOT / "nemogate.yaml")
 
     def backend_for(session):
-        session.uuid = FINAL
+        session.files[WRITTEN] = b"x"  # the final image holds what the coder wrote
         return backend
 
     runner = Runner(
@@ -215,7 +197,7 @@ def test_a_drop_with_nothing_to_remove_on_a_return_boundary_is_also_a_mutation_n
         ledger=full.ledger,
         config=load_config(REPO_ROOT / "config.yaml"),
         runs_dir=tmp_path / "runs",
-        client_factory=FakeClient,
+        sandbox_factory=fake_sandbox,
         backend_factory=backend_for,
         allow_dirty=True,
     )

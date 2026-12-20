@@ -961,18 +961,20 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+contree = [
+    { name = "contree-sdk" },
+]
 nebius = [
     { name = "langchain-openai" },
     { name = "openai" },
 ]
 proof = [
-    { name = "contree-sdk" },
     { name = "langgraph-checkpoint-sqlite" },
 ]
 
 [package.dev-dependencies]
 dev = [
-    { name = "nemogate", extra = ["nebius", "proof"] },
+    { name = "nemogate", extra = ["contree", "nebius", "proof"] },
     { name = "pytest" },
     { name = "ruff" },
     { name = "tavily-python" },
@@ -980,7 +982,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "contree-sdk", marker = "extra == 'proof'", specifier = "==0.3.6" },
+    { name = "contree-sdk", marker = "extra == 'contree'", specifier = "==0.3.6" },
     { name = "deepagents", specifier = ">=0.7.23" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "langchain", specifier = ">=1.4.4" },
@@ -992,11 +994,11 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.14.0" },
     { name = "pyyaml", specifier = ">=6.0.3" },
 ]
-provides-extras = ["nebius", "proof", "repair"]
+provides-extras = ["nebius", "contree", "proof", "repair"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "nemogate", extras = ["nebius", "proof", "repair"] },
+    { name = "nemogate", extras = ["nebius", "proof", "repair", "contree"] },
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "ruff", specifier = ">=0.16.10" },
     { name = "tavily-python", specifier = ">=0.8.5" },

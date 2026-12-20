@@ -2,7 +2,7 @@
 
 from typing import Annotated, Self
 
-from pydantic import BaseModel, Field, TypeAdapter, model_validator
+from pydantic import AliasChoices, BaseModel, Field, TypeAdapter, model_validator
 
 from nemogate.schemas.enums import (
     STRICT,
@@ -80,7 +80,11 @@ class RunRecord(BaseModel):
     tokens: dict[Role, Annotated[int, Field(ge=0)]]
     cost_usd: float = Field(ge=0, allow_inf_nan=False)
     checkpoint_id: NonEmptyStr | None
-    contree_image: NonEmptyStr | None
+    # Image of the sandbox's final state. Records written before the rename carry it under the
+    # legacy key contree_image, which is accepted as a read alias only; dumps write final_image.
+    final_image: NonEmptyStr | None = Field(
+        validation_alias=AliasChoices("final_image", "contree_image")
+    )
     model_ids: dict[Role, NonEmptyStr]
     safe_config_hash: NonEmptyStr
     ledger_hash: NonEmptyStr

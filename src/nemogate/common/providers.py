@@ -71,7 +71,7 @@ def _normalise(name: str) -> str:
     return re.sub(r"[-_.]+", "_", name).lower()
 
 
-def _install_hint(entry_point: Any, error: ImportError) -> str:
+def install_hint(entry_point: Any, error: ImportError) -> str:
     """`install with: pip install '<dist>[<extra>]'` from the distribution's own metadata.
 
     The extra is the one whose requirements include the package the failed import named. With no
@@ -101,7 +101,7 @@ def get_provider(name: str) -> ProviderFactory:
         except ImportError as exc:
             raise ProviderUnavailableError(
                 f"provider {name!r} needs an optional package that is not installed ({exc}); "
-                f"{_install_hint(entry_point, exc)}"
+                f"{install_hint(entry_point, exc)}"
             ) from exc
         _REGISTRY[name] = factory
         return factory

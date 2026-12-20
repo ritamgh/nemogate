@@ -101,7 +101,7 @@ def finished(
         tokens={role: 1 for role in Role},
         cost_usd=0.01,
         checkpoint_id=None,
-        contree_image=None,
+        final_image=None,
         **_repro(sha),
     )
     (run_dir / "record.json").write_text(record.model_dump_json())

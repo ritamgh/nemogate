@@ -23,13 +23,18 @@ dependencies = [
 [project.entry-points."nemogate.providers"]
 token_factory = "nemogate.adapters.token_factory:create_chat_model"
 
+[project.entry-points."nemogate.sandboxes"]
+contree = "nemogate.adapters.contree:create_sandbox"
+
 [project.optional-dependencies]
 nebius = [
     "langchain-openai>=1.7.0",
     "openai>=3.27.0",
 ]
-proof = [
+contree = [
     "contree-sdk==0.3.6",
+]
+proof = [
     "langgraph-checkpoint-sqlite>=3.1.1",
 ]
 repair = []
@@ -40,10 +45,13 @@ exclude = ["**/tests"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]
+markers = [
+    "docker: needs a running Docker daemon; skipped when `docker info` fails",
+]
 
 [dependency-groups]
 dev = [
-    "nemogate[nebius,proof,repair]",
+    "nemogate[nebius,proof,repair,contree]",
     "pytest>=9.1.1",
     "ruff>=0.16.10",
     "tavily-python>=0.8.5",

@@ -259,7 +259,13 @@ def test_the_cap_ends_a_run_through_the_real_gate_and_recorder(tmp_path):
     from nemogate.gate.tests.stubs import picks
     from nemogate.ledger import load_ledger
     from nemogate.oracle import evaluate
-    from nemogate.proof.tests.test_noop_guard import BASE, FINAL, WITH_RULE, FakeClient, Task
+    from nemogate.proof.tests.test_noop_guard import (
+        SEED_REF,
+        WITH_RULE,
+        WRITTEN,
+        Task,
+        fake_sandbox,
+    )
     from nemogate.schemas.config import load_config
     from refapp.team import build_team
 
@@ -283,8 +289,8 @@ def test_the_cap_ends_a_run_through_the_real_gate_and_recorder(tmp_path):
         def tasks(self):
             return [Task()]
 
-        async def base_image(self, client):
-            return BASE
+        async def base_image(self, sandbox):
+            return await sandbox.image_from(SEED_REF)
 
         def build(self, backend, *, middleware, subagent_middleware, checkpointer):
             self.builds += 1
@@ -310,7 +316,7 @@ def test_the_cap_ends_a_run_through_the_real_gate_and_recorder(tmp_path):
                 shell_repo=str(tmp_path / "repo"),
             )
 
-        async def task_success(self, session, task):
+        async def task_success(self, sandbox, image, task):
             return True, ""
 
     (tmp_path / "repo").mkdir()
@@ -322,7 +328,7 @@ def test_the_cap_ends_a_run_through_the_real_gate_and_recorder(tmp_path):
     full = load_ledger(REPO_ROOT / "nemogate.yaml")
 
     def backend_for(session):
-        session.uuid = FINAL
+        session.files[WRITTEN] = b"x"  # the final image holds what the coder wrote
         return backend
 
     app = GateApp()
@@ -333,7 +339,7 @@ def test_the_cap_ends_a_run_through_the_real_gate_and_recorder(tmp_path):
         ledger=full.ledger,
         config=load_config(REPO_ROOT / "config.yaml"),
         runs_dir=tmp_path / "runs",
-        client_factory=FakeClient,
+        sandbox_factory=fake_sandbox,
         backend_factory=backend_for,
         allow_dirty=True,
         subagent_step_limit=LIMIT,

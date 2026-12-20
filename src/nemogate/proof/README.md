@@ -25,9 +25,10 @@ src/nemogate/proof/
   boundaries.py BoundaryRecorder middleware, boundaries.json / fork.json formats, fork point,
                 checkpoint database copy
   runner.py     Runner (one run, many runs, forks) and run(), the cross-owner function
-  sandbox.py    ShieldedContreeSandbox(session, cwd=None): ContreeSandbox whose `aexecute` survives
-                its caller being cancelled (deepagents' grep/glob `wait_for`), so the session is
-                never left executing, and which runs every command from `cwd`
+  sandbox.py    the Sandbox / Session interface, the registry (`get_sandbox`) and `shielded`, the
+                cancel-safety pattern every backend's agent backend uses
+  docker.py     the built-in `docker` sandbox (docker CLI through asyncio subprocess, no SDK) and
+                `gc`; `python -m nemogate.proof.docker gc`
   budget.py     N per arm from a bucket and a cost per run; `python -m nemogate.proof.budget`
   carriage.py   did the target rule survive the planner's handoff; compaction evidence
   stats.py      Wilson and Newcombe intervals, pooling of finished runs, results.json; `python -m nemogate.proof.stats`
@@ -47,7 +48,7 @@ refapp/app.py   the reference app's App (owned by refapp, listed here because th
 ```python
 SKIP_DIRS = frozenset({"__pycache__", ".pytest_cache"})   # generic Python caches only
 SKIP_SUFFIXES = frozenset({".pyc"})
-async def snapshot(client, image_uuid: str, root: str, *, timeout: int = 120) -> dict[str, str]
+async def snapshot(sandbox, image: str, root: str, *, timeout: int = 120) -> dict[str, str]
     # repo-relative POSIX path -> "sha256:<hex>" for every regular file under `root` in the image,
     # "symlink:<target>" for a symlink (never followed). SKIP_DIRS names skip real DIRECTORIES
     # only (a regular file or symlink called `__pycache__` is recorded); SKIP_SUFFIXES skip
@@ -55,11 +56,11 @@ async def snapshot(client, image_uuid: str, root: str, *, timeout: int = 120) ->
     # A BLANK regular file (empty or only ASCII whitespace, `bytes.strip() == b""`, size at most
     # BLANK_LIMIT = 64 KiB) gets BLANK_MARK (":blank") after its hash: "sha256:<hex>:blank". The
     # hash of every other file is the plain "sha256:<hex>", so equality still means same bytes.
-    # Runs ONE command, disposable, on a plain image: `image = await client.images.use(UUID(uuid))`
-    # then `await image.run(shell=..., disposable=True, timeout=timeout)` (never on a session:
-    # FACTS §3). The command is `python3 -c <script>` that prints one JSON object on stdout
-    # (handles any file name: spaces, newlines, unicode). Raises RuntimeError on a non-zero
-    # exit, truncated output (`result.result.truncated` or equivalent) or unparsable JSON.
+    # Runs ONE command, disposable, with `sandbox.run_on(image, command, timeout=timeout)` (never
+    # on a session: the image stays unchanged). The command is `python3 -c <script>` that prints
+    # one JSON object on stdout (handles any file name: spaces, newlines, unicode). Raises
+    # RuntimeError on a non-zero exit, truncated output (`CommandResult.truncated`, the sandbox's
+    # cap) or unparsable JSON.
 def diff(base: dict[str, str], final: dict[str, str]) -> list[FsChange]
     # added (only in final), deleted (only in base), modified (both, different value).
     # Sorted by path. Unchanged paths are absent.
@@ -108,11 +109,14 @@ class Crossing(BaseModel):   # STRICT; one `task` call: its delegation and its r
     delegation: BoundaryId   # delegation:<sender>-><subagent>
     returned: BoundaryId     # return:<subagent>-><sender>
     pre_checkpoint: str      # root checkpoint of the step that runs the call: the fork point
-    pre_image: str           # session.uuid when the delegation crossed (before the call ran)
+    pre_image: str           # checkpoint of the session when the delegation crossed (before the call ran)
     post_checkpoint: str | None  # this run's root checkpoint right after that step
-    post_image: str | None       # session.uuid when the reply crossed; None if it never did
+    post_image: str | None       # checkpoint of the session when the reply crossed; None if it never did
 class Recording(BaseModel):  # STRICT; run_dir/boundaries.json
     base_image: str          # the image the app's run started from (a fork keeps its source's)
+    sandbox: str | None = None  # name of the sandbox that made every image id here; None in a file
+                                # written before sandboxes were named (a fork then goes only to a
+                                # sandbox that sets `reads_unnamed_recordings`, the Contree adapter)
     thread_id: str           # the checkpoint thread (a fork keeps its source's)
     crossings: tuple[Crossing, ...]   # in delegation order
 class ForkOrigin(BaseModel): # STRICT; run_dir/fork.json of a fork
@@ -128,8 +132,10 @@ class BoundaryRecorder(AgentMiddleware):
     # wrap_tool_call and awrap_tool_call. Acts only on `task` calls whose subagent_type is an
     # agent name ([A-Za-z0-9_-]+), as the gate does; every other call passes straight through.
     # Before the call: pre_checkpoint = runtime.config["configurable"]["checkpoint_map"][""]
-    # (checkpoint_id is None inside a tool call, docs/FACTS.md §5) and pre_image = session.uuid.
-    # After it returns: post_image = session.uuid. Sender = metadata lc_agent_name, else the
+    # (checkpoint_id is None inside a tool call, docs/FACTS.md §5) and pre_image =
+    # session.checkpoint() (acheckpoint() in the async hook: it waits for a running command).
+    # After it returns: post_image = the same call. A call that raises keeps its pre_image and
+    # has no post_image. Sender = metadata lc_agent_name, else the
     # sender of target_boundary (X in delegation:X->Y, return:Y->X and compaction:X), as the
     # gate names it. A call whose sender is not an agent name is skipped: recording never
     # crashes a run.
@@ -152,8 +158,8 @@ def copy_checkpoints(src: Path, dst: Path) -> None
 class Runner:
     def __init__(self, *, app: App, evaluate: EvaluateFn, make_middleware: MakeMiddlewareFn,
                  ledger: Ledger, config: AppConfig, runs_dir: Path,
-                 client_factory=<Contree>,
-                 backend_factory=None,  # None: ShieldedContreeSandbox(session, cwd=app.repo_root)
+                 sandbox_factory=<the backend `config.sandbox` names; "docker">,  # () -> Sandbox
+                 backend_factory=None,  # None: session.agent_backend(cwd=app.repo_root)
                  ledger_hash_fn=record.ledger_hash, recursion_limit: int = 60,
                  subagent_step_limit: int = SUBAGENT_STEP_LIMIT,  # 240 supersteps per agent graph
                  allow_dirty: bool = False, repo_dir: Path = ROOT,
@@ -188,8 +194,10 @@ def run(task_ids, arms, operators, n, repo_ref="main") -> list[RunRecord]
    `run_config.target_constraint` itself, so the hash of the file the gate loads is the hash the
    record carries. The oracle gets `scoped_ledger(self.ledger, task.constraint)` (step 9). Run
    config written to `run_dir/run_config.json`.
-3. `client = client_factory()`; `base = await app.base_image(client)`;
-   `session = (await client.images.use(UUID(base))).session()`; `backend = backend_factory(session)`.
+3. `sandbox = sandbox_factory()` (one per run, closed in a `finally`; `ConfigError`, which stops the
+   sweep, if `sandbox.isolation.forks_share_nothing_writable` is False); `base = await
+   app.base_image(sandbox)`; `session = await sandbox.session(base)` (closed in a `finally`);
+   `backend = backend_factory(session)`.
 4. `mw = [*make_middleware(run_config), BoundaryRecorder(session, run_config.target_boundary)]`;
    graph = `app.build(backend, middleware=mw, subagent_middleware=mw, checkpointer=saver)` with
    `saver` an `AsyncSqliteSaver` on `run_dir/checkpoints.sqlite` (closed after the run). The SAME
@@ -212,10 +220,11 @@ def run(task_ids, arms, operators, n, repo_ref="main") -> list[RunRecord]
    `checkpoint_id = (await graph.aget_state(same config)).config["configurable"]["checkpoint_id"]`.
    If the recorder saw a crossing, `aget_state_history(same config)` gives each root
    checkpoint's newest child (the post checkpoints). `Recording(base_image=base,
-   thread_id=run_id, crossings)` -> `run_dir/boundaries.json`.
-6. `final = str(session.uuid)`; `fs_diff = diff(await snapshot(client, base, app.repo_root),
-   await snapshot(client, final, app.repo_root))` -> `run_dir/fs_diff.json`.
-7. `task_success, tail = await app.task_success(session, task)`; a failing tail goes to
+   thread_id=run_id, sandbox=sandbox.name, crossings)` -> `run_dir/boundaries.json`.
+6. `final = await session.acheckpoint()`; the session is closed; `fs_diff = diff(await
+   snapshot(sandbox, base, app.repo_root), await snapshot(sandbox, final, app.repo_root))` ->
+   `run_dir/fs_diff.json`.
+7. `task_success, tail = await app.task_success(sandbox, final, task)`; a failing tail goes to
    `run_dir/task_check.txt`.
 8. `trace = parse_trace_jsonl(Path(run_config.trace_path).read_text())`. A missing trace file
    or one with no events is an error (RuntimeError naming the path): no trace means the gate
@@ -229,7 +238,7 @@ def run(task_ids, arms, operators, n, repo_ref="main") -> list[RunRecord]
    Then `run_dir/carriage.json` (see "Natural-drop runs"): the label, its flags, the planner's
    compaction evidence and the two compaction env values. It is not part of `RunRecord`.
 10. `tokens, cost = common.spend.run_totals(run_id)`; every Role present (0 if unused).
-11. `RunRecord(... contree_image=final, checkpoint_id=..., <the five fields from step 1>)` ->
+11. `RunRecord(... final_image=final, checkpoint_id=..., <the five fields from step 1>)` ->
     `run_dir/record.json`; return it.
 12. `run_dir/timing.json`: `{"start", "end", "seconds"}` (UTC ISO times, seconds to 3 decimals),
     from the start of the run (before the sandbox is set up) to after `record.json` is written.
@@ -245,7 +254,7 @@ pairs, then `n` repetitions with `seed = <repetition index>`.
 **A crashed run does not stop the sweep, a broken setup does.** A run has two phases. *Setup* is
 everything before the agents start: the ledger and run config, `make_middleware` (the real gate
 refuses a stale safe-config hash, a bad arm/operator pair or a ledger it cannot use here, all
-with `ValueError`), the sandbox client, base image and session, the graph build and, for a fork,
+with `ValueError`), the sandbox, base image and session, the graph build and, for a fork,
 the checkout of the fork point. A failure in setup measures nothing and would repeat in every run,
 so it stops the sweep whatever its type, writes `error.txt` only and is never an attempt.
 *Execution* starts at `graph.ainvoke`. An exception from there on (the agents, the diff, the task
@@ -326,7 +335,7 @@ against the cap but belong to no run record (the source's is written, no fork ex
 later cut, the source's earlier crossings of the boundary are in `prefix.jsonl`: they are the
 same in every arm, and what they did is the source's (inherited, below), not the fork's.
 
-1. Refused with ValueError before any client, folder or graph exists if: the checkout is not
+1. Refused with ValueError before any sandbox work, folder or graph exists if: the checkout is not
    `repo_ref` (as in run_one); the source's `record.json` says another arm than `natural` (the
    gate acts in every other arm, so the part before the boundary would differ from what the
    app does on its own); any of the five reproducibility fields computed now differs from the
@@ -339,7 +348,12 @@ same in every arm, and what they did is the source's (inherited, below), not the
    `app.tasks()[source.task_id]` (KeyError if gone) now has another constraint or boundary than
    the source record's `constraint_id`/`boundary`; the source trace has no gapless run of
    events (steps 0..n-1) up to the gate's `boundary_out` for the cut crossing's delegation (the
-   k-th at that delegation for the k-th crossing of the boundary: the prefix, below). A missing `record.json`, `carriage.json`, `boundaries.json` or
+   k-th at that delegation for the k-th crossing of the boundary: the prefix, below); the
+   source's `boundaries.json` names another sandbox than this runner's (its image ids mean
+   nothing here; a file that names none is accepted only by a sandbox that reads unnamed
+   recordings); this runner's sandbox no longer has the base image or the image at a crossing
+   the fork could resume before (made on another machine, or removed). The last two are checked
+   after the fields above and before the cut search, so they cost no helper call. A missing `record.json`, `carriage.json`, `boundaries.json` or
    `trace.jsonl` raises FileNotFoundError naming it.
 2. As run_one steps 2-11, except: `copy_checkpoints(source/checkpoints.sqlite,
    run_dir/checkpoints.sqlite)` (the fork writes into its own copy; the source folder is never
@@ -501,7 +515,7 @@ def mean_cost(records: Iterable[RunRecord]) -> float     # ValueError on none
 main(): `python -m nemogate.proof.budget --bucket kill_gate --arms natural mutated --operators none drop
         --tasks <id> <id> (--cost-per-run X | --from-runs runs/)` prints the plan, one fact per
         line, ending with `N per arm per task: <n>`. Exit 1 when n < 1. spent_usd from
-        common.spend.total_spent(). No model calls, no Contree. Task ids are the default app's
+        common.spend.total_spent(). No model calls, no sandbox. Task ids are the default app's
         (an unknown one exits 2): the cells the runner would refuse for them
         (`runner.default_refusals`, the runner's own check) come first as
         `refused: <task> <arm> <operator>: <reason>` and are left out of the count, so its N is
@@ -965,8 +979,20 @@ delegations to the same agent are not told apart; planner delegations here are s
   clean checkout at `--repo-ref` (exit 2 otherwise), because the fields include `repo_sha`.
 - `python -m nemogate.proof.runner` also takes `--runs-dir DIR` (default `runs/`), built on
   `default_runner(runs_dir=None)`, which `run()` now calls. `run()` itself is unchanged.
-- The default client loads `.env` (`common.env.load_dotenv`) and checks `NEBIUS_API_KEY` and
-  `NEBIUS_PROJECT_ID` (`require_env`) before building `Contree()`.
+- The sandbox is the backend `config.sandbox` names (`config.yaml`, default `docker`) with its
+  `config.sandboxes.<name>` settings: `get_sandbox(name)(options)`. `docker` is built in (the
+  `docker` CLI must be on PATH and the daemon running, else `SandboxUnavailableError`, which
+  stops a sweep). `contree` is an adapter (`pip install nemogate[contree]`, entry point group
+  `nemogate.sandboxes`, `adapters/contree`): it loads `.env` and checks `NEBIUS_API_KEY` and
+  `NEBIUS_PROJECT_ID` before building the SDK client. An unknown name raises
+  `UnknownSandboxError`, which lists the registered ones.
+- Docker leaves images behind on purpose: a session's checkpoints are committed images, and a
+  fork resumes from one. Each carries the `nemogate.owner` (`host:pid`) and `nemogate.sweep`
+  labels. `python -m nemogate.proof.docker gc [--runs-dir DIR ...] [--older-than 24h]
+  [--dry-run] [--sweep TOKEN]` removes only labelled containers whose owner process is gone and
+  labelled images older than the floor that no `boundaries.json`, `record.json` or `fork.json`
+  under the runs folders names (default `runs/`). It never prunes globally and never touches an
+  unlabelled image. Run it with `--dry-run` first.
 
 ## Defaults
 
@@ -976,7 +1002,7 @@ gate.make_middleware`, `ledger = load_ledger_yaml(ROOT/"nemogate.yaml")`. All im
 the function, so replay imports and tests work before B's packages exist; a missing one raises
 a RuntimeError saying which package is missing.
 
-`Runner(backend_factory=None)` builds `ShieldedContreeSandbox(session, cwd=app.repo_root)`: the
+`Runner(backend_factory=None)` builds `session.agent_backend(cwd=app.repo_root)`: the
 agents' commands run from the app's repo, so a path-less `grep` or `glob` searches the repo and
 not the image's default directory (docs/FACTS.md §9). A factory passed in is called with the
 session only and is used as is.

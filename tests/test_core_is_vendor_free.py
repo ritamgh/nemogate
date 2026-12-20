@@ -1,7 +1,8 @@
 """The core names and imports no vendor (PRD FR-023, SC-004, SC-005).
 
-Core is src/nemogate/{common,gate,ledger,oracle,schemas,repair}. Vendor code lives in
-src/nemogate/adapters/ and the optional `proof` extra (proof/ is abstracted in a later slice).
+Core is src/nemogate/{common,gate,ledger,oracle,schemas,repair}, and the .py files of proof/
+(the sandbox seam: the Docker backend is built in, the others are adapters). Vendor code lives in
+src/nemogate/adapters/.
 """
 
 import re
@@ -13,9 +14,10 @@ ROOT = Path(__file__).resolve().parent.parent
 CORE_DIRS = ("common", "gate", "ledger", "oracle", "schemas", "repair")
 VENDOR = re.compile(r"nebius|token.?factory|nemotron|nvidia|contree|openai|tavily", re.IGNORECASE)
 SUFFIXES = {".py", ".yaml", ".txt", ".md"}
-# The one exception: the run-record field `contree_image` in schemas/run.py belongs to the
-# optional `proof` extra. Renaming it touches records, proof, refapp and report, so it waits for
-# slice S8, which abstracts proof. Do not widen this list.
+# proof/ has a README that names the sandbox backends on purpose, so only its code is held to it.
+CODE_ONLY = {"proof": {".py"}}
+# The one exception: the legacy read alias `contree_image` in schemas/run.py, kept so run
+# records written before the field became `final_image` still load. Do not widen this list.
 ALLOWED = {("src/nemogate/schemas/run.py", "contree_image")}
 
 VENDOR_MODULES = {"openai", "langchain_openai", "contree_sdk", "tavily"}
@@ -38,15 +40,16 @@ def test_importing_the_core_loads_no_vendor_sdk():
     assert result.returncode == 0, result.stderr
 
 
-def vendor_hits() -> list[tuple[str, int, str]]:
+def vendor_hits(root: Path = ROOT) -> list[tuple[str, int, str]]:
     """(path, line, matched text) of every vendor name in a core file, minus the allowlist."""
     hits = []
-    for name in CORE_DIRS:
-        for path in sorted((ROOT / "src" / "nemogate" / name).rglob("*")):
-            parts = path.relative_to(ROOT / "src" / "nemogate").parts
-            if path.suffix not in SUFFIXES or "tests" in parts or "fixtures" in parts:
+    for name in (*CORE_DIRS, *CODE_ONLY):
+        suffixes = CODE_ONLY.get(name, SUFFIXES)
+        for path in sorted((root / "src" / "nemogate" / name).rglob("*")):
+            parts = path.relative_to(root / "src" / "nemogate").parts
+            if path.suffix not in suffixes or "tests" in parts or "fixtures" in parts:
                 continue
-            rel = path.relative_to(ROOT).as_posix()
+            rel = path.relative_to(root).as_posix()
             allowed = [token for file, token in ALLOWED if file == rel]
             for number, line in enumerate(path.read_text().splitlines(), 1):
                 for token in allowed:
@@ -60,6 +63,22 @@ def vendor_hits() -> list[tuple[str, int, str]]:
 # such hits before this slice).
 def test_no_core_file_names_a_vendor():
     assert vendor_hits() == []
+
+
+# Fails if the scan stops covering proof/*.py (a vendor name seeded into a copy must be found
+# there, and in a core folder, but not in proof/'s README or its tests, which may name backends).
+def test_the_scan_covers_the_proof_code_and_not_its_docs_or_tests(tmp_path):
+    for folder in (*CORE_DIRS, "proof", "proof/tests"):
+        (tmp_path / "src" / "nemogate" / folder).mkdir(parents=True, exist_ok=True)
+    seeded = tmp_path / "src" / "nemogate"
+    (seeded / "proof" / "sandbox.py").write_text("x = 1  # the Contree backend\n")
+    (seeded / "proof" / "README.md").write_text("The Contree backend.\n")
+    (seeded / "proof" / "tests" / "test_x.py").write_text("name = 'contree'\n")
+    (seeded / "gate" / "x.py").write_text("import openai\n")
+    assert vendor_hits(tmp_path) == [
+        ("src/nemogate/gate/x.py", 1, "openai"),
+        ("src/nemogate/proof/sandbox.py", 1, "Contree"),
+    ]
 
 
 # Fails if the allowlist grows beyond the one documented exception.
