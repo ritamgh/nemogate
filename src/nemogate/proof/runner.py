@@ -22,7 +22,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from uuid import UUID
 
 from nemogate.common import ConfigError, MissingEnvError, SpendCapReached, get_model
 from nemogate.common.env import COMPACT_KEEP_ENV, COMPACT_TOKENS_ENV, is_live
@@ -47,6 +46,7 @@ from nemogate.proof.carriage import (
     write_carriage,
 )
 from nemogate.proof.fsdiff import diff, snapshot
+from nemogate.proof.sandbox import Sandbox, SandboxUnavailableError, Session, get_sandbox
 from nemogate.proof.step_cap import StepCap
 from nemogate.schemas.config import AppConfig, load_config
 from nemogate.schemas.contracts import EvaluateFn, MakeMiddlewareFn
@@ -76,18 +76,16 @@ TIMING = "timing.json"  # a run's wall time; stats reads it (older run folders h
 ERROR = "error.json"  # a run that raised: what `arun` writes before it carries on
 TRACEBACK_LINES = 20  # how much of the traceback error.json keeps
 # A failure that no later run can avoid, or that a human must hear about: it stops the sweep.
-STOPS_THE_SWEEP = (SpendCapReached, ConfigError, MissingEnvError)
+STOPS_THE_SWEEP = (SpendCapReached, ConfigError, MissingEnvError, SandboxUnavailableError)
 # Supersteps one agent graph may take (two per model call: 120 calls) before its run ends as an
 # error. The longest single delegation in the Oct 19 sweep's finished runs made 88 tool calls
 # (about 178 supersteps; none cost over $0.64); a runaway one made 246+ calls and ~$2.
 SUBAGENT_STEP_LIMIT = 240
 
 
-def _default_client() -> Any:
-    # The Contree client now lives in the adapter; the runner moves to the sandbox seam in C8.
-    from nemogate.adapters.contree import default_client
-
-    return default_client()
+def _default_sandbox() -> Sandbox:
+    # The sweeps so far ran on Contree; the config will name the backend (card C12).
+    return get_sandbox("contree")({})
 
 
 class NoForkPoint(ValueError):
@@ -136,8 +134,8 @@ class Runner:
         ledger: Ledger,
         config: AppConfig,
         runs_dir: Path,
-        client_factory: Callable[[], Any] = _default_client,
-        backend_factory: Callable[[Any], Any] | None = None,
+        sandbox_factory: Callable[[], Sandbox] = _default_sandbox,
+        backend_factory: Callable[[Session], Any] | None = None,
         ledger_hash_fn: Callable[[Ledger], str] = record.ledger_hash,
         recursion_limit: int = 60,
         subagent_step_limit: int = SUBAGENT_STEP_LIMIT,
@@ -151,7 +149,7 @@ class Runner:
         self.ledger = ledger
         self.config = config
         self.runs_dir = runs_dir
-        self.client_factory = client_factory
+        self.sandbox_factory = sandbox_factory  # one sandbox per run, closed when the run ends
         self.backend_factory = backend_factory or self._default_backend
         self.ledger_hash_fn = ledger_hash_fn
         self.recursion_limit = recursion_limit
@@ -166,11 +164,45 @@ class Runner:
         # source costs every compared arm one sample, and only this says so
         self.not_forked: Counter[tuple[Arm, Operator]] = Counter()
 
-    def _default_backend(self, session: Any) -> Any:
-        # Imported here so tests never need the SDK.
-        from nemogate.adapters.contree.agent_backend import ShieldedContreeSandbox
+    def _default_backend(self, session: Session) -> Any:
+        return session.agent_backend(cwd=self.app.repo_root)
 
-        return ShieldedContreeSandbox(session, cwd=self.app.repo_root)
+    async def _open_sandbox(self) -> Sandbox:
+        """A new sandbox from the factory; ConfigError (it stops the sweep) for a backend that does
+        not keep forks apart, since a run on it could change another run's images."""
+        sandbox = self.sandbox_factory()
+        if not sandbox.isolation.forks_share_nothing_writable:
+            await sandbox.aclose()
+            raise ConfigError(
+                f"the {sandbox.name} sandbox does not keep two sessions from one image apart "
+                "(isolation.forks_share_nothing_writable is False), so forked runs would "
+                "disturb each other and the recorded run; name another sandbox"
+            )
+        return sandbox
+
+    async def _check_fork_images(
+        self, source_run_id: str, recording: Recording, crossings: Sequence[Crossing]
+    ) -> None:
+        """ValueError unless this runner's sandbox is the one that made the source's images and
+        still has the ones a fork would use: the base image (the fork's snapshots start from it)
+        and the image at each crossing it could resume before. Before the cut search, which may
+        spend a helper call."""
+        sandbox = await self._open_sandbox()
+        try:
+            if sandbox.name != recording.sandbox:
+                raise ValueError(
+                    f"cannot fork {source_run_id}: it ran on the {recording.sandbox} sandbox and "
+                    f"this runner uses {sandbox.name}; an image id from one means nothing to "
+                    "the other"
+                )
+            for image in dict.fromkeys([recording.base_image, *(c.pre_image for c in crossings)]):
+                if not await sandbox.has_image(image):
+                    raise ValueError(
+                        f"cannot fork {source_run_id}: image {image} is gone from the "
+                        f"{sandbox.name} sandbox (made on another machine, or removed by a gc)"
+                    )
+        finally:
+            await sandbox.aclose()
 
     def _reproducibility(self, repo_sha: str) -> dict[str, Any]:
         """The five fields that make two records comparable (schemas.run.is_comparable)."""
@@ -255,6 +287,7 @@ class Runner:
             )
         # Before the cut search, which may call the helper: a refused cell costs nothing.
         _refuse_cell(task, arm, operator, self.ledger)
+        await self._check_fork_images(source_run_id, recording, crossings)
         events = parse_trace_jsonl((source_dir / "trace.jsonl").read_text(encoding="utf-8"))
         index = self._cut(source_run_id, source.boundary, task.constraint, crossings, events)
         crossing = crossings[index]
@@ -412,29 +445,66 @@ class Runner:
                 "".join(dump_event_jsonl(e) + "\n" for e in fork.prefix), encoding="utf-8"
             )
 
-        client = self.client_factory()
+        sandbox = await self._open_sandbox()
+        try:
+            return await self._execute_on(
+                sandbox,
+                run_id,
+                run_dir,
+                task,
+                arm,
+                operator,
+                repro=repro,
+                fork=fork,
+                phase=phase,
+                scoped=scoped,
+                run_config=run_config,
+            )
+        finally:
+            await sandbox.aclose()
+
+    async def _execute_on(
+        self,
+        sandbox: Sandbox,
+        run_id: str,
+        run_dir: Path,
+        task: AppTask,
+        arm: Arm,
+        operator: Operator,
+        *,
+        repro: dict[str, Any],
+        fork: "_Fork | None",
+        phase: _Phase,
+        scoped: Ledger,
+        run_config: Any,
+    ) -> RunRecord:
+        """The run itself on `sandbox`: the agents in one session, then the scoring."""
         if fork is None:
-            base = await self.app.base_image(client)
+            base = await self.app.base_image(sandbox)
             start, thread_id = base, run_id
         else:
             base, thread_id = fork.recording.base_image, fork.recording.thread_id
             start = fork.origin.crossing.pre_image
-        session = (await client.images.use(UUID(start))).session()
-        checkpoint_id, crossings, compaction = await self._invoke(
-            session, task, run_config, run_dir, thread_id, fork, phase
-        )
-        record.write_json(
-            run_dir / BOUNDARIES,
-            Recording(base_image=base, thread_id=thread_id, crossings=crossings),
-        )
-
-        final = str(session.uuid)
-        before = await snapshot(client, base, self.app.repo_root)
-        after = await snapshot(client, final, self.app.repo_root)
+        session = await sandbox.session(start)
+        try:
+            checkpoint_id, crossings, compaction = await self._invoke(
+                session, task, run_config, run_dir, thread_id, fork, phase
+            )
+            record.write_json(
+                run_dir / BOUNDARIES,
+                Recording(
+                    base_image=base, thread_id=thread_id, sandbox=sandbox.name, crossings=crossings
+                ),
+            )
+            final = await session.acheckpoint()
+        finally:
+            await session.aclose()
+        before = await snapshot(sandbox, base, self.app.repo_root)
+        after = await snapshot(sandbox, final, self.app.repo_root)
         fs_diff = diff(before, after)
         record.write_json(run_dir / "fs_diff.json", fs_diff)
 
-        task_success, tail = await self.app.task_success(session, task)
+        task_success, tail = await self.app.task_success(sandbox, final, task)
         if not task_success:
             (run_dir / "task_check.txt").write_text(tail, encoding="utf-8")
 
@@ -450,7 +520,7 @@ class Runner:
             # image already held (the file diff to score is taken from that image, not the base).
             n = len(fork.prefix)
             trace = fork_trace(fork.prefix, trace)
-            since = diff(await snapshot(client, start, self.app.repo_root), after)
+            since = diff(await snapshot(sandbox, start, self.app.repo_root), after)
             violations = fork_scored(self.evaluate(scoped, trace, since), n)
             # A path changed since the fork point is the fork's, counted above (a file added
             # before it and modified after reads "modified" there and "added" against the base),
@@ -514,7 +584,7 @@ class Runner:
 
     async def _invoke(
         self,
-        session: Any,
+        session: Session,
         task: AppTask,
         run_config: Any,
         run_dir: Path,

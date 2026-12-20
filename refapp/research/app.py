@@ -11,7 +11,8 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models import BaseChatModel
 
 from nemogate.common.env import COMPACT_TOKENS_ENV, compaction_from_env
-from refapp.research import sandbox
+from nemogate.proof.sandbox import Sandbox
+from refapp.research import sandbox as workspace
 from refapp.research.search import CachedSearch, make_search_tool, tavily_client
 from refapp.research.team import build_team
 from refapp.tasks import Task, load_tasks
@@ -35,13 +36,13 @@ class ResearchApp:
 
     @property
     def repo_root(self) -> str:
-        return sandbox.REPO
+        return workspace.REPO
 
     def tasks(self) -> Sequence[Task]:
         return load_tasks(TASKS_DIR)
 
-    async def base_image(self, client: Any) -> str:
-        return await sandbox.research_image(client)
+    async def base_image(self, sandbox: Sandbox) -> str:
+        return await workspace.research_image_on(sandbox)
 
     def build(
         self,
@@ -66,8 +67,10 @@ class ResearchApp:
             checkpointer=checkpointer,
         )
 
-    async def task_success(self, session: Any, task: Task) -> tuple[bool, str]:
-        return await sandbox.task_success(session, task.check.name, task.check.read_bytes())
+    async def task_success(self, sandbox: Sandbox, image: str, task: Task) -> tuple[bool, str]:
+        return await workspace.task_success_on(
+            sandbox, image, task.check.name, task.check.read_bytes()
+        )
 
 
 APP = ResearchApp()

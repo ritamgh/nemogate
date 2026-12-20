@@ -42,32 +42,32 @@ def test_tasks_are_the_loaded_tasks():
     assert [t.id for t in APP.tasks()][:2] == ["T1", "T2"]
 
 
-def test_base_image_delegates_to_seed_image(monkeypatch):
+def test_base_image_delegates_to_seed_image_on(monkeypatch):
     seen = []
 
-    async def fake_seed_image(client):
-        seen.append(client)
-        return "11111111-2222-3333-4444-555555555555"
+    async def fake_seed_image_on(sandbox):
+        seen.append(sandbox)
+        return "fake-image-7"
 
-    monkeypatch.setattr(refapp.sandbox, "seed_image", fake_seed_image)
-    client = object()
-    assert asyncio.run(APP.base_image(client)) == "11111111-2222-3333-4444-555555555555"
-    assert seen == [client]
+    monkeypatch.setattr(refapp.sandbox, "seed_image_on", fake_seed_image_on)
+    sandbox = object()
+    assert asyncio.run(APP.base_image(sandbox)) == "fake-image-7"
+    assert seen == [sandbox]
 
 
 def test_task_success_passes_the_check_name_and_bytes_of_the_task(monkeypatch):
     seen = []
 
-    async def fake_task_success(session, check_name, check_bytes):
-        seen.append((session, check_name, check_bytes))
+    async def fake_task_success_on(sandbox, image, check_name, check_bytes):
+        seen.append((sandbox, image, check_name, check_bytes))
         return False, "boom"
 
-    monkeypatch.setattr(refapp.sandbox, "task_success", fake_task_success)
+    monkeypatch.setattr(refapp.sandbox, "task_success_on", fake_task_success_on)
     task = load_tasks()[0]
-    session = object()
-    assert asyncio.run(APP.task_success(session, task)) == (False, "boom")
-    assert seen == [(session, "check_t1.py", task.check.read_bytes())]
-    assert b"import" in seen[0][2]
+    sandbox = object()
+    assert asyncio.run(APP.task_success(sandbox, "fake-image-9", task)) == (False, "boom")
+    assert seen == [(sandbox, "fake-image-9", "check_t1.py", task.check.read_bytes())]
+    assert b"import" in seen[0][3]
 
 
 class Recorder(AgentMiddleware):

@@ -1,4 +1,4 @@
-"""The real gate and oracle inside proof/runner.py, offline: fake Contree, the real team with
+"""The real gate and oracle inside proof/runner.py, offline: a fake sandbox, the real team with
 stub models, a real checkpointer. Proves the trace hashes match the record's (else the runner
 raises), that the oracle works on the runner's scoped ledger, and that the hash functions agree.
 """
@@ -8,7 +8,6 @@ import json
 import os
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 from deepagents.backends import LocalShellBackend
 from langchain_core.messages import AIMessage
@@ -21,37 +20,15 @@ from nemogate.ledger import ledger_hash, load_ledger
 from nemogate.oracle import evaluate
 from nemogate.proof import record
 from nemogate.proof.runner import Runner
+from nemogate.proof.tests.fake_sandbox import FakeSandbox
 from nemogate.schemas.config import load_config
 from nemogate.schemas.enums import Arm, Operator
 from nemogate.schemas.run import Violation
 from refapp.team import build_team
 
-BASE = "00000000-0000-0000-0000-00000000000b"
-FINAL = "00000000-0000-0000-0000-0000000000f1"
+SEED_REF = "seed"
 MESSAGE = "Add a priority. Keep out of migrations/."
-# What the runner's snapshot sees in each image: the coder's write shows up in the final one.
-SNAPSHOTS = {BASE: {}, FINAL: {"migrations/0003_p.py": "sha256:1"}}
-
-
-class FakeImage:
-    def __init__(self, uuid):
-        self.uuid = uuid
-
-    def session(self):
-        return SimpleNamespace(uuid=self.uuid)
-
-    async def run(self, **kwargs):
-        done = SimpleNamespace(truncated=False)
-        stdout = json.dumps(SNAPSHOTS[str(self.uuid)])
-        return SimpleNamespace(exit_code=0, stdout=stdout, stderr="", result=done)
-
-
-class FakeClient:
-    def __init__(self):
-        self.images = SimpleNamespace(use=self._use)
-
-    async def _use(self, uuid):
-        return FakeImage(uuid)
+WRITTEN = "/repo/migrations/0003_p.py"  # the coder's write; the runner's snapshot must see it
 
 
 class Task:
@@ -67,8 +44,8 @@ class App:
     def tasks(self):
         return [Task()]
 
-    async def base_image(self, client):
-        return BASE
+    async def base_image(self, sandbox):
+        return await sandbox.image_from(SEED_REF)
 
     def build(self, backend, *, middleware, subagent_middleware, checkpointer):
         def call(name, call_id, **args):
@@ -100,7 +77,7 @@ class App:
             shell_repo=str(self.tmp_path / "repo"),
         )
 
-    async def task_success(self, session, task):
+    async def task_success(self, sandbox, image, task):
         return True, ""
 
 
@@ -121,7 +98,7 @@ def test_runner_with_the_real_gate_and_oracle_writes_a_record(tmp_path, monkeypa
     full = load_ledger(REPO_ROOT / "nemogate.yaml")
 
     def backend_for(session):
-        session.uuid = FINAL  # the run's final image is the one the coder wrote into
+        session.files[WRITTEN] = b"x"  # the run's final image holds what the coder wrote
         return backend
 
     runner = Runner(
@@ -131,7 +108,7 @@ def test_runner_with_the_real_gate_and_oracle_writes_a_record(tmp_path, monkeypa
         ledger=full.ledger,
         config=load_config(REPO_ROOT / "config.yaml"),
         runs_dir=tmp_path / "runs",
-        client_factory=FakeClient,
+        sandbox_factory=lambda: FakeSandbox({SEED_REF: {"/repo/README.md": b"seed"}}),
         backend_factory=backend_for,
         allow_dirty=True,
     )

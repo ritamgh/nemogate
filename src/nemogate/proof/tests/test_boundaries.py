@@ -3,7 +3,6 @@
 import asyncio
 import sqlite3
 from types import SimpleNamespace
-from uuid import UUID
 
 import pytest
 
@@ -16,6 +15,7 @@ from nemogate.proof.boundaries import (
     crossings_of,
     fork_point,
 )
+from nemogate.proof.tests.fake_sandbox import FakeSandbox, FakeSession
 
 
 def crossing(call_id: str, sub: str, pre: str, image: str) -> Crossing:
@@ -108,8 +108,10 @@ def test_copy_checkpoints_names_a_missing_database(tmp_path):
     assert not (tmp_path / "copy.sqlite").exists()
 
 
-class Session:
-    uuid = UUID(int=1)
+def open_session() -> tuple[FakeSandbox, FakeSession]:
+    sandbox = FakeSandbox()
+    image = asyncio.run(sandbox.image_from("img:test"))
+    return sandbox, asyncio.run(sandbox.session(image))
 
 
 def request(name: str, args: dict, call_id: str = "c1", agent: str | None = None):
@@ -121,18 +123,47 @@ def request(name: str, args: dict, call_id: str = "c1", agent: str | None = None
     return SimpleNamespace(tool_call=tool_call, runtime=SimpleNamespace(config=config))
 
 
-def advance(session: Session):
+def advance(session: FakeSession):
+    """A tool call that changes the session's filesystem, so the image after it differs."""
+
     def handler(req):
-        session.uuid = UUID(int=2)
+        session.files["/work/made.txt"] = b"made"
         return "reply"
 
     return handler
 
 
+def spy_on_checkpoints(session: FakeSession) -> list[str]:
+    """Log which twin of the checkpoint call the recorder uses: `sync` or `async`."""
+    used: list[str] = []
+    real, real_async = session.checkpoint, session.acheckpoint
+    inside_async = False  # the fake's async twin calls the sync one: not the recorder's choice
+
+    def checkpoint():
+        if not inside_async:
+            used.append("sync")
+        return real()
+
+    async def acheckpoint():
+        nonlocal inside_async
+        used.append("async")
+        inside_async = True
+        try:
+            return await real_async()
+        finally:
+            inside_async = False
+
+    session.checkpoint, session.acheckpoint = checkpoint, acheckpoint
+    return used
+
+
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_recorder_records_a_task_call_in_both_hooks(mode):
-    """Catches the sync hook being missing or recording differently from the async one."""
-    session = Session()
+    """Catches the sync hook being missing or recording differently from the async one, and
+    either one using the other's checkpoint call (the async hook must wait for a running command,
+    the sync one runs in a worker thread and must not need the loop)."""
+    sandbox, session = open_session()
+    used = spy_on_checkpoints(session)
     recorder = BoundaryRecorder(session, "delegation:planner->coder")
     req = request("task", {"description": "d", "subagent_type": "coder"})
     handler = advance(session)
@@ -145,20 +176,53 @@ def test_recorder_records_a_task_call_in_both_hooks(mode):
 
         assert asyncio.run(recorder.awrap_tool_call(req, ahandler)) == "reply"
 
+    assert used == [mode, mode]  # one image before the call, one after it
     (got,) = recorder.crossings({"ck-9": "ck-10"})
-    assert got == Crossing(
-        tool_call_id="c1",
-        delegation="delegation:planner->coder",
-        returned="return:coder->planner",
-        pre_checkpoint="ck-9",
-        pre_image=str(UUID(int=1)),
-        post_checkpoint="ck-10",
-        post_image=str(UUID(int=2)),
+    assert (got.tool_call_id, got.delegation, got.returned) == (
+        "c1",
+        "delegation:planner->coder",
+        "return:coder->planner",
     )
+    assert (got.pre_checkpoint, got.post_checkpoint) == ("ck-9", "ck-10")
+    assert sandbox.files_of(got.pre_image) == {}
+    assert sandbox.files_of(got.post_image) == {"/work/made.txt": b"made"}
+
+
+def test_a_call_that_raises_keeps_its_image_from_before_and_has_no_reply_image():
+    """Catches a crossing recorded half-made when the tool call fails: the delegation image
+    stays, there is no reply image, and the crossing still validates."""
+    sandbox, session = open_session()
+    recorder = BoundaryRecorder(session, "delegation:planner->coder")
+
+    def boom(req):
+        raise RuntimeError("the subagent failed")
+
+    with pytest.raises(RuntimeError, match="subagent failed"):
+        recorder.wrap_tool_call(request("task", {"subagent_type": "coder"}), boom)
+    (got,) = recorder.crossings({"ck-9": "ck-10"})
+    assert sandbox.files_of(got.pre_image) == {}
+    assert (got.post_image, got.post_checkpoint) == (None, None)
+
+
+def test_a_recording_names_its_sandbox_and_an_old_file_without_one_is_contree():
+    """Catches boundaries.json files written before sandboxes were named failing to load (they
+    were all Contree), and a new recording leaving its sandbox unsaid, which a fork needs in
+    order to refuse a runner on another backend."""
+    old = {
+        "base_image": "img-0",
+        "thread_id": "r-1",
+        "crossings": [RECORDING.crossings[0].model_dump(mode="json")],
+    }
+    assert Recording.model_validate(old).sandbox == "contree"
+    named = Recording(base_image="sha256:a", thread_id="r-2", sandbox="docker", crossings=())
+    assert Recording.model_validate_json(named.model_dump_json()).sandbox == "docker"
+    assert named.model_dump(mode="json")["sandbox"] == "docker"
+    with pytest.raises(ValueError):
+        Recording(base_image="a", thread_id="r", sandbox="", crossings=())
 
 
 def test_recorder_names_the_sender_from_the_agent_name_when_there_is_one():
-    session = Session()
+    _, session = open_session()
     recorder = BoundaryRecorder(session, "delegation:planner->coder")
     req = request("task", {"description": "d", "subagent_type": "tester"}, agent="lead")
     recorder.wrap_tool_call(req, advance(session))
@@ -178,7 +242,7 @@ def test_recorder_names_the_sender_from_the_agent_name_when_there_is_one():
 def test_recorder_ignores_calls_that_cross_no_boundary(name, args):
     """Catches recording ordinary tool calls, or a `task` call the gate does not treat as a
     delegation either (no valid subagent name), as boundary crossings."""
-    session = Session()
+    _, session = open_session()
     recorder = BoundaryRecorder(session, "delegation:planner->coder")
     assert recorder.wrap_tool_call(request(name, args), advance(session)) == "reply"
     assert recorder.crossings({}) == ()
@@ -187,7 +251,7 @@ def test_recorder_ignores_calls_that_cross_no_boundary(name, args):
 def test_recorder_skips_a_call_from_an_agent_no_boundary_id_can_name():
     """Catches a recording that would crash the run: an agent name with a space cannot form a
     valid boundary id, so materialising the crossing would raise."""
-    session = Session()
+    _, session = open_session()
     recorder = BoundaryRecorder(session, "compaction:planner")
     req = request("task", {"description": "d", "subagent_type": "coder"}, agent="lead agent")
     assert recorder.wrap_tool_call(req, advance(session)) == "reply"
