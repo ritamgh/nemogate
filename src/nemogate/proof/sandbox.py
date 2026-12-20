@@ -198,3 +198,13 @@ async def shielded[T](lock: asyncio.Lock, coro: Awaitable[T]) -> T:
     except asyncio.CancelledError:
         task.add_done_callback(_retrieve)
         raise
+
+
+def _docker(options: Mapping[str, Any]) -> Sandbox:
+    # Imported here: `proof/docker.py` imports this module.
+    from nemogate.proof.docker import DockerSandbox
+
+    return DockerSandbox(options)
+
+
+register_sandbox("docker", _docker)
