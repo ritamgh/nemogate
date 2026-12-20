@@ -7,12 +7,16 @@ the real daemon answered (Docker 29.9.2, containerd image store) is in docs/FACT
 `proof/tests/test_docker_live.py` runs the contract against a real daemon and
 `proof/tests/test_docker_argv.py` pins the argv with a fake CLI.
 
+`python -m nemogate.proof.docker gc` removes what a sweep left behind (see `gc`): only containers
+and images that carry the `nemogate.owner` label, never a global prune.
+
 A session is one container started with `sleep infinity` as PID 1. Each command is
 `docker exec ... timeout -s KILL <t> sh -c <command>`, followed by `kill -KILL -1`, so no process
 outlives a command and a checkpoint (`docker commit`) needs no pause. An image id is what
 `docker image inspect` calls `Id`; a checkpoint is a new image of the container's root filesystem.
 """
 
+import argparse
 import asyncio
 import io
 import json
@@ -22,12 +26,15 @@ import posixpath
 import re
 import shlex
 import socket
+import sys
 import tarfile
 import time
 import uuid
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
 from typing import Any, NoReturn
 
 from deepagents.backends.protocol import ExecuteResponse, FileDownloadResponse, FileUploadResponse
@@ -677,3 +684,276 @@ class DockerAgentBackend(BaseSandbox):
         return _from_thread(
             self._session._loop, lambda: self.adownload_files(paths), "download_files"
         )
+
+
+# -- gc: remove what nemogate itself left behind ----------------------------------------------
+
+LABEL_OWNER = "nemogate.owner"  # `<host>:<pid>` of the process that made the container or image
+LABEL_SWEEP = "nemogate.sweep"
+DEFAULT_OLDER_THAN_S = 24 * 3600.0
+# Where a run folder keeps an image id: boundaries.json (base, pre and post), record.json
+# (final; the legacy key of records written before the rename), fork.json (a source's crossing).
+_RECORD_FILES = ("boundaries.json", "record.json", "fork.json")
+_IMAGE_KEYS = frozenset({"base_image", "pre_image", "post_image", "final_image", "contree_image"})
+_AGE = re.compile(r"(\d+(?:\.\d+)?)([smhd]?)")
+
+
+@dataclass(frozen=True)
+class GcItem:
+    kind: str  # "container" or "image"
+    id: str
+    reason: str  # why it goes, why it stays, or what Docker said when it would not go
+
+
+@dataclass
+class GcReport:
+    """What `gc` decided. `containers` and `images` are the ones removed (or, in a dry run,
+    the ones that would be); `kept` is every labelled candidate it left, with the reason."""
+
+    dry_run: bool
+    containers: list[GcItem] = field(default_factory=list)
+    images: list[GcItem] = field(default_factory=list)
+    kept: list[GcItem] = field(default_factory=list)
+    failed: list[GcItem] = field(default_factory=list)
+
+
+def parse_age(text: str) -> float:
+    """Seconds in `90m`, `24h`, `2d`, `30s` or a bare number of seconds; ValueError otherwise."""
+    found = _AGE.fullmatch(text.strip())
+    if not found:
+        raise ValueError(f"{text!r} is not an age like 24h, 90m, 2d or 30s")
+    unit = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[found.group(2)]
+    return float(found.group(1)) * unit
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # it exists, under another user
+    return True
+
+
+def _collect(node: Any, found: set[str]) -> None:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in _IMAGE_KEYS and isinstance(value, str):
+                found.add(value)
+            else:
+                _collect(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            _collect(value, found)
+
+
+def referenced_images(runs_dirs: Sequence[Path]) -> set[str]:
+    """Every image id a run folder under `runs_dirs` names. A folder that is missing, or a record
+    that does not parse, is a ValueError: guessing "nothing is referenced" would make every old
+    image removable."""
+    found: set[str] = set()
+    for root in runs_dirs:
+        if not Path(root).is_dir():
+            raise ValueError(f"runs folder {root} is not a folder: gc needs the runs to keep")
+        for name in _RECORD_FILES:
+            for path in sorted(Path(root).rglob(name)):
+                try:
+                    _collect(json.loads(path.read_text()), found)
+                except (OSError, ValueError) as exc:
+                    raise ValueError(f"cannot read {path}: {exc}") from exc
+    return found
+
+
+def _created(info: dict) -> float | None:
+    try:
+        return datetime.fromisoformat(info["Created"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+async def gc(
+    runs_dirs: Sequence[Path],
+    *,
+    older_than: float = DEFAULT_OLDER_THAN_S,
+    dry_run: bool = False,
+    sweep: str | None = None,
+    docker: str = "docker",
+    now: Callable[[], float] = time.time,
+    alive: Callable[[int], bool] = _pid_alive,
+) -> GcReport:
+    """Remove the containers and images nemogate made and no run needs any more.
+
+    Only what carries the `nemogate.owner` label is a candidate: the listing is filtered on it and
+    each image's own labels are checked again, so an unlabelled image is never touched. Never a
+    prune, never a name pattern, and an image is removed without `-f`.
+
+    - A container goes when its owner label names a process on this host that is gone. An owner
+      still running, on another host, or unreadable keeps it.
+    - An image goes when it is at least `older_than` seconds old and no `boundaries.json`,
+      `record.json` or `fork.json` under `runs_dirs` names it (`referenced_images`). The base
+      image a sweep pulled has no label and stays.
+    - `sweep` narrows both to one sweep token. `dry_run` decides and reports but removes nothing.
+
+    A removal Docker refuses (an image a container still uses) is reported in `failed`, and the
+    rest go on. A daemon that cannot be reached raises SandboxUnavailableError.
+    """
+    if not runs_dirs:
+        raise ValueError("gc needs at least one runs folder, so it knows which images to keep")
+    if sweep is not None and not _TOKEN.fullmatch(sweep):
+        raise ValueError(f"sweep {sweep!r} must match [A-Za-z0-9_.-]+")
+    keep = referenced_images(runs_dirs)
+    box = DockerSandbox({"docker": docker})
+    only = f"label={LABEL_SWEEP}={sweep}" if sweep else f"label={LABEL_OWNER}"
+    report = GcReport(dry_run)
+    host = socket.gethostname()
+
+    async def listing(*argv: str) -> list[str]:
+        done = await box._docker(*argv, "--filter", only, deadline=_PROBE_TIMEOUT_S)
+        if done.hung or done.code != 0:
+            _fail(done, argv[0] + " " + argv[1])
+        return _text(done.stdout).splitlines()
+
+    async def remove(item: GcItem, *argv: str) -> None:
+        done = await box._docker(*argv, deadline=_CLEANUP_TIMEOUT_S)
+        message = _message(done)
+        if done.hung or (done.code != 0 and _daemon_down(message)):
+            _fail(done, " ".join(argv[:2]))
+        gone = done.code == 0 or "No such" in message
+        if gone:
+            (report.containers if item.kind == "container" else report.images).append(item)
+        else:
+            report.failed.append(GcItem(item.kind, item.id, message))
+
+    def decide(item: GcItem, goes: bool) -> bool:
+        if not goes:
+            report.kept.append(item)
+        return goes
+
+    rows = await listing(
+        "container",
+        "ls",
+        "-a",
+        "--no-trunc",
+        "--format",
+        '{{.ID}} {{.Label "' + LABEL_OWNER + '"}}',
+    )
+    doomed: list[GcItem] = []
+    for row in rows:
+        parts = row.split()
+        if not parts:
+            continue
+        container, owner = parts[0], parts[1] if len(parts) > 1 else ""
+        name, _, pid = owner.rpartition(":")
+        if not owner:
+            reason, goes = f"no {LABEL_OWNER} label (unlabelled)", False
+        elif not pid.isdigit():
+            reason, goes = f"owner label {owner!r} is unreadable", False
+        elif name != host:
+            reason, goes = f"owner {owner} is on another host", False
+        elif alive(int(pid)):
+            reason, goes = f"owner process {pid} is still running", False
+        else:
+            reason, goes = f"owner process {pid} is gone", True
+        item = GcItem("container", container, reason)
+        if decide(item, goes):
+            doomed.append(item)
+    for item in doomed:
+        if dry_run:
+            report.containers.append(item)
+        else:
+            await remove(item, "rm", "-f", item.id)
+
+    cutoff = now() - older_than
+    doomed = []
+    for image in dict.fromkeys(await listing("image", "ls", "-a", "--no-trunc", "-q")):
+        done = await box._docker("image", "inspect", image)
+        if done.hung or done.code != 0:
+            if not done.hung and "no such image" in _message(done).lower():
+                continue  # removed since the listing
+            _fail(done, f"image inspect {image}")
+        try:
+            info = json.loads(done.stdout)[0]
+        except (ValueError, IndexError, TypeError) as exc:
+            raise SandboxError(f"docker image inspect {image} printed no image: {exc}") from exc
+        labels = (info.get("Config") or {}).get("Labels") or {}
+        made = _created(info)
+        known = {image, info.get("Id")}
+        if LABEL_OWNER not in labels:
+            reason, goes = f"no {LABEL_OWNER} label (unlabelled)", False
+        elif known & keep:
+            reason, goes = "referenced by a recorded run", False
+        elif made is None:
+            reason, goes = "its creation time is unreadable", False
+        elif made > cutoff:
+            reason, goes = f"younger than {older_than / 3600:g}h", False
+        else:
+            reason, goes = f"unreferenced, {(now() - made) / 3600:.1f}h old", True
+        item = GcItem("image", image, reason)
+        if decide(item, goes):
+            doomed.append(item)
+    for item in doomed:
+        if dry_run:
+            report.images.append(item)
+        else:
+            await remove(item, "image", "rm", item.id)
+    return report
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m nemogate.proof.docker",
+        description="Clean up the Docker containers and images nemogate made.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    cleaner = commands.add_parser(
+        "gc",
+        help="remove labelled containers of dead runs and images no recorded run names",
+        description=(
+            f"Remove only what carries the {LABEL_OWNER} label: containers whose owner process "
+            "is gone, and images old enough that no boundaries.json, record.json or fork.json "
+            "under --runs-dir names. Never a global prune."
+        ),
+    )
+    cleaner.add_argument(
+        "--runs-dir",
+        action="append",
+        type=Path,
+        help="a runs folder whose records keep their images (repeatable; default: runs/)",
+    )
+    cleaner.add_argument("--older-than", default="24h", help="image age floor (default 24h)")
+    cleaner.add_argument("--sweep", help="only what this nemogate.sweep token made")
+    cleaner.add_argument("--docker", default="docker", help="the docker CLI (default: docker)")
+    cleaner.add_argument(
+        "--dry-run", action="store_true", help="list what would go; remove nothing"
+    )
+    args = parser.parse_args(argv)
+    if args.runs_dir is None:
+        from nemogate.proof.runner import RUNS_DIR
+
+        args.runs_dir = [RUNS_DIR]
+    try:
+        report = asyncio.run(
+            gc(
+                args.runs_dir,
+                older_than=parse_age(args.older_than),
+                dry_run=args.dry_run,
+                sweep=args.sweep,
+                docker=args.docker,
+            )
+        )
+    except (ValueError, SandboxError) as exc:
+        print(f"gc: {exc}", file=sys.stderr)
+        return 2
+    verb = "would remove" if report.dry_run else "removed"
+    for item in [*report.containers, *report.images]:
+        print(f"{verb} {item.kind} {item.id} ({item.reason})")
+    for item in report.kept:
+        print(f"keep {item.kind} {item.id} ({item.reason})")
+    for item in report.failed:
+        print(f"FAILED {item.kind} {item.id}: {item.reason}")
+    return 1 if report.failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
