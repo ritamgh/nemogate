@@ -42,7 +42,9 @@ def created(hours_ago: float) -> str:
 
 OLD_FREE, OLD_BASE, OLD_PRE, OLD_POST, OLD_FINAL = (sha(c) for c in "12345")
 YOUNG, UNLABELLED, LIVE_OWNED, FOREIGN, GARBLED = (sha(c) for c in "6789a")
-ALIVE, DEAD, OTHER_HOST = 4242, 4343, 4444
+# `main` asks the real process table, so the live owner must really exist and the dead one never can
+# (Linux hands out pids below 2**22).
+ALIVE, DEAD, OTHER_HOST = os.getpid(), 2**22, 4444
 
 IMAGES = {  # id -> (hours old, labels)
     OLD_FREE: (48, {"nemogate.owner": f"{HOST}:{DEAD}", "nemogate.sweep": "s"}),
