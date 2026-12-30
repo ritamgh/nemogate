@@ -4,14 +4,15 @@ The map for agents starting a session. Rules: `AGENTS.md`. Plan: `docs/SPEC.md`.
 
 NemoGate tests whether rules survive handoffs between agents in a Deep Agents system, proves any loss with forked runs in a sandbox (Docker by default, Contree optional), and writes the patch that stops it. It also ships a drop-in rule guard (`Guard`) that blocks rule-breaking tool calls. Models are NVIDIA Nemotron through Nebius Token Factory, only through `get_model(role)`, which resolves the config's `provider` through a registry.
 
-## Status (2026-12-20)
+## Status (2026-12-30)
 
 On main (64b3d59): the installable package `nemogate` under `src/nemogate/`, the guard (`from nemogate import Guard, GuardLoopError`, four rule types), and CI on Python 3.11 to 3.13. Landed since the guard (#122): #123 approval fix (approve only on an explicit yes, fail closed), #124 vendor-free core (provider registry, `adapters/`), #125 sandbox seam (Docker default, Contree optional adapter, `final_image` with `contree_image` kept as a read alias). The hackathon work (sweeps, results page, repair rounds) is finished and written up in `docs/areas/history.md`. Known failing tests: 8 golden-byte tests in `report/tests/test_site*.py` (they predate this work; CI deselects them).
 
 Open follow-ups:
 - CI needs a docker-test step and proof/contree install legs (`ci.yml` is protected, the user's).
-- `/cso` on main before the first release (running).
-- Contree end to end has never run (needs a credential).
+- The `/cso` run on main finished 2026-12-20 23:57 IST with partial coverage and one low finding (container hardening). The full pre-release security audit is still pending.
+- PR #126 (Docker sandbox hardening, for that finding) is open and awaiting review.
+- The new Contree adapter (#125) has never run end to end (needs a credential); older published runs used Contree.
 - B's review of #124 and #125 is pending.
 
 ## Layout
