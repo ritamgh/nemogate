@@ -8,6 +8,14 @@ providers:                # per-provider settings, free-form; read by that provi
 
 sandbox: docker           # the registered sandbox backend proof runs on (proof/sandbox.py); `contree` needs the contree extra
 sandboxes: {}             # per-backend settings, free-form; read by that backend only
+# `docker` options (each container, session or one-shot, gets these defaults; all optional):
+#   memory: 2g              # --memory
+#   cpus: 2                 # --cpus
+#   pids_limit: 512         # --pids-limit (a fork bomb stops at this many processes)
+#   cap_drop: [ALL]         # --cap-drop per entry; [] drops nothing; [NET_RAW, MKNOD] drops only those
+#   no_new_privileges: true # --security-opt no-new-privileges
+#   docker: docker          # the CLI to run;  sweep: <label token>
+# e.g.  sandboxes: {docker: {memory: 4g, pids_limit: 1024}}
 
 models:
   helper:

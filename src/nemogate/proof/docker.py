@@ -66,7 +66,21 @@ _IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 _CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 _MEMORY = re.compile(r"\d+[bkmgBKMG]?")
 _TOKEN = re.compile(r"[A-Za-z0-9_.-]+")
-_OPTIONS = ("docker", "memory", "cpus", "sweep")
+_CAPABILITY = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+_OPTIONS = (
+    "docker",
+    "memory",
+    "cpus",
+    "pids_limit",
+    "cap_drop",
+    "no_new_privileges",
+    "sweep",
+)
+# What every container gets unless `sandboxes.docker` says otherwise: the agent inside is
+# untrusted, so a fork bomb or a memory fill must not stall the host (FACTS 15).
+_DEFAULT_MEMORY = "2g"
+_DEFAULT_CPUS = "2"
+_DEFAULT_PIDS_LIMIT = 512
 _TAR_OVERHEAD = 1024 * 1024  # room for tar headers and padding around a file of MAX_OUTPUT bytes
 
 _spawn = asyncio.create_subprocess_exec  # the one place a process starts; tests replace it
@@ -217,7 +231,9 @@ def _from_thread(
 
 class DockerSandbox:
     """`Sandbox` over the `docker` CLI. Options (config `sandboxes.docker`): `docker` (CLI path),
-    `memory` and `cpus` (limits per container), `sweep` (the label token; random by default)."""
+    `memory` (default 2g), `cpus` (default 2) and `pids_limit` (default 512), the limits per
+    container; `cap_drop` (list of capabilities to drop, default `[ALL]`) and
+    `no_new_privileges` (default true); `sweep` (the label token; random by default)."""
 
     name = "docker"
     isolation = Isolation(
@@ -237,17 +253,37 @@ class DockerSandbox:
                 f"unknown docker sandbox option(s) {unknown}; allowed: {', '.join(_OPTIONS)}"
             )
         self._binary = str(options.get("docker") or "docker")
-        memory, cpus = options.get("memory"), options.get("cpus")
-        if memory is not None and not _MEMORY.fullmatch(str(memory)):
+        memory = options.get("memory", _DEFAULT_MEMORY)
+        cpus = options.get("cpus", _DEFAULT_CPUS)
+        pids = options.get("pids_limit", _DEFAULT_PIDS_LIMIT)
+        cap_drop = options.get("cap_drop", ["ALL"])
+        no_new_privileges = options.get("no_new_privileges", True)
+        if not _MEMORY.fullmatch(str(memory)):
             raise ValueError(f"docker sandbox option memory {memory!r} is not like '512m' or '2g'")
-        if cpus is not None and not _positive_number(str(cpus)):
+        if not _positive_number(str(cpus)):
             raise ValueError(f"docker sandbox option cpus {cpus!r} is not a positive number")
+        if isinstance(pids, bool) or not isinstance(pids, int) or pids < 1:
+            raise ValueError(f"docker sandbox option pids_limit {pids!r} is not a positive integer")
+        if not isinstance(cap_drop, (list, tuple)) or not all(
+            isinstance(cap, str) and _CAPABILITY.fullmatch(cap) for cap in cap_drop
+        ):
+            raise ValueError(
+                f"docker sandbox option cap_drop {cap_drop!r} is not a list of capability "
+                "names such as ['ALL'] or ['NET_RAW']"
+            )
+        if not isinstance(no_new_privileges, bool):
+            raise ValueError(
+                f"docker sandbox option no_new_privileges {no_new_privileges!r} is not a bool"
+            )
         sweep = str(options.get("sweep") or uuid.uuid4().hex[:12])
         if not _TOKEN.fullmatch(sweep):
             raise ValueError(f"docker sandbox option sweep {sweep!r} must match [A-Za-z0-9_.-]+")
         self._limits = [
-            *(["--memory", str(memory)] if memory is not None else []),
-            *(["--cpus", str(cpus)] if cpus is not None else []),
+            *("--memory", str(memory)),
+            *("--cpus", str(cpus)),
+            *("--pids-limit", str(pids)),
+            *(arg for cap in cap_drop for arg in ("--cap-drop", cap)),
+            *(["--security-opt", "no-new-privileges"] if no_new_privileges else []),
         ]
         self._labels = [
             *("--label", f"nemogate.owner={socket.gethostname()}:{os.getpid()}"),
