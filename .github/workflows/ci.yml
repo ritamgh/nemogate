@@ -76,7 +76,11 @@ jobs:
       - run: docker info
       - run: docker pull python:3.12-slim # the tests' base image
       - run: uv sync
-      - run: uv run pytest -m docker -rs
+      - name: Docker tests (any skip fails the job)
+        shell: bash # with pipefail, so a failing pytest is not hidden by tee
+        run: |
+          uv run pytest -m docker -rs | tee "$RUNNER_TEMP/docker-tests.log"
+          ! grep -qE '[0-9]+ skipped' "$RUNNER_TEMP/docker-tests.log"
 
   # Builds ./Dockerfile and runs it with no network: the guard quickstart (scripted model) and
   # the audit of the saved runs (no model). No key, no credit.
@@ -88,7 +92,10 @@ jobs:
           persist-credentials: false
       - run: docker build -t nemogate:ci .
       - name: Audit the saved runs in the image
-        run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges nemogate:ci
+        run: |
+          out=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges nemogate:ci)
+          echo "$out"
+          grep -qx '3 runs, 3 match, 0 differ' <<<"$out"
       - name: Guard quickstart blocks the forbidden write
         run: |
           out=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \

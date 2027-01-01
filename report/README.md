@@ -353,7 +353,8 @@ it, and its credits are Token Factory only).
 `serve.py` is a stdlib file server for `results/site/` (GET and HEAD only, no directory listing,
 `/healthz` returns 200, port from `--port` or `$PORT`, default 8080). `Dockerfile` copies it and
 the built page into a `python:3.12-slim` image that runs as a non-root user. The root
-`.dockerignore` lets only those files into the build context, so `.env` never enters it. Local
+`.dockerignore` is an allow-list shared with the root `Dockerfile`: `.env` never enters the build
+context, and only those files are copied into this image. Local
 check, no cloud: `uv run python -m report.serve --dir results/site` then open
 `http://localhost:8080/`. The facts below are in `docs/FACTS.md` section 11; most are from the
 docs and not yet confirmed by a real deploy.

@@ -19,4 +19,8 @@
 **/.env*
 **/__pycache__
 **/*.pyc
+**/runs
+**/*.sqlite*
+**/*.pem
+**/*.key
 src/**/tests
