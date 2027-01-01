@@ -93,13 +93,13 @@ jobs:
       - run: docker build -t nemogate:ci .
       - name: Audit the saved runs in the image
         run: |
-          out=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges nemogate:ci)
+          out=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges nemogate:ci) || { echo "$out"; exit 1; }
           echo "$out"
           grep -qx '3 runs, 3 match, 0 differ' <<<"$out"
       - name: Guard quickstart blocks the forbidden write
         run: |
           out=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-            -w /app/examples/quickstart nemogate:ci python app.py)
+            -w /app/examples/quickstart nemogate:ci python app.py) || { echo "$out"; exit 1; }
           echo "$out"
           grep -q '^write_file -> error: Blocked by rule no-migrations: ' <<<"$out"
 

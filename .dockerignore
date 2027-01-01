@@ -17,10 +17,14 @@
 !examples/
 # Never, even inside an allowed folder (keep these last: a later line wins).
 **/.env*
+**/*.env
 **/__pycache__
 **/*.pyc
 **/runs
 **/*.sqlite*
+**/*.db
+**/checkpoints
+**/*heldout*
 **/*.pem
 **/*.key
 src/**/tests
