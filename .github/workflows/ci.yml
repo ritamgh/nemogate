@@ -61,3 +61,50 @@ jobs:
       - run: uv sync
       - run: uv pip install -U deepagents
       - run: uv run --no-sync pytest src/nemogate/gate -q
+
+  # The tests marked `docker` drive a real daemon. They skip when there is none, which would let
+  # this job pass having tested nothing, so `docker info` runs first and fails the job instead.
+  docker-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: docker info
+      - run: docker pull python:3.12-slim # the tests' base image
+      - run: uv sync
+      - run: uv run pytest -m docker -rs
+
+  # Builds ./Dockerfile and runs it with no network: the guard quickstart (scripted model) and
+  # the audit of the saved runs (no model). No key, no credit.
+  docker-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker build -t nemogate:ci .
+      - name: Audit the saved runs in the image
+        run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges nemogate:ci
+      - name: Guard quickstart blocks the forbidden write
+        run: |
+          out=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -w /app/examples/quickstart nemogate:ci python app.py)
+          echo "$out"
+          grep -q '^write_file -> error: Blocked by rule no-migrations: ' <<<"$out"
+
+  # The wheel in fresh venvs, one leg per extra (core, nebius, proof, contree): imports and
+  # registration only, so no key, no model call and no sandbox run.
+  install-legs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: bash scripts/fresh_venv_check.sh
