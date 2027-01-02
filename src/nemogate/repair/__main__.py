@@ -7,7 +7,9 @@ Spends credit (Ultra and Super calls, then N re-runs on the patched commit), so 
 without NEMOGATE_LIVE=1. Without --yes it prints the planned re-runs and what the repair bucket
 allows, and stops; it also refuses an --n larger than the bucket allows (AGENTS.md rule 3).
 Editable files are read from HEAD, so uncommitted edits never reach the repair branch, and
-protected files (ledger, config, pipeline, tests, tasks, check scripts) are refused outright.
+protected files (ledger, config, pipeline, tests, tasks, check scripts) are refused outright, as
+is a Python file that holds more than prompt strings. The re-runs get only the environment
+variables they need; name any other one in --pass-env.
 
 Exit status: 0 accepted, 1 rejected, 2 refused before spending, 3 not judged. A round is not
 judged when it is stopped (Ctrl-C, SIGTERM) or its re-runs fail after the patch passed the guards.
@@ -30,7 +32,7 @@ from nemogate.common.env import REPO_ROOT, is_live
 from nemogate.common.spend import total_spent
 from nemogate.proof.budget import mean_cost, plan
 from nemogate.repair.evidence import load_evidence, load_records
-from nemogate.repair.guards import GuardViolation, check_editable
+from nemogate.repair.guards import GuardViolation, check_editable, check_prompt_modules
 from nemogate.repair.loop import MIN_RUNS, RepairResult, repair_once, stopped_result, write_report
 from nemogate.repair.worktree import WorktreeRerun
 from nemogate.schemas.config import load_config
@@ -82,6 +84,10 @@ def main(
     parser.add_argument("--ledger", default="nemogate.yaml", help="the ledger (append-only)")
     parser.add_argument("--out", type=Path, default=Path("runs") / "repair")
     parser.add_argument("--yes", action="store_true", help="confirm the planned re-runs")
+    parser.add_argument(
+        "--pass-env", nargs="+", default=[], metavar="NAME",
+        help="more environment variables to hand to the re-runs (names only)",
+    )  # fmt: skip
     args = parser.parse_args(argv)
 
     if not is_live():
@@ -92,8 +98,12 @@ def main(
         editable = [_repo_relative(path) for path in args.editable]
         ledger_file = _repo_relative(args.ledger)
         check_editable(editable)
+        check_prompt_modules({path: _at_head(path) for path in editable})
     except GuardViolation as exc:
         print(f"refusing: {exc}", file=sys.stderr)
+        return 2
+    except UnicodeDecodeError:
+        print("refusing: every --editable file must be UTF-8 text", file=sys.stderr)
         return 2
     except ValueError:
         print(f"refusing: every path must be inside the repository ({REPO_ROOT}); run from "
@@ -160,6 +170,7 @@ def main(
             operators=[args.operator],
             n=args.n,
             on_start=on_start,
+            pass_env=args.pass_env,
         )
     previous = None
     if threading.current_thread() is threading.main_thread():

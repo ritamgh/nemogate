@@ -909,6 +909,76 @@ def test_cli_refuses_protected_editable_files(live_cli, capsys, path):
     assert "protected" in capsys.readouterr().err
 
 
+def past_the_live_check(monkeypatch, tmp_path):
+    """The CLI module with its live check answered yes. NEMOGATE_LIVE itself stays unset."""
+    from nemogate.repair import __main__ as cli
+
+    monkeypatch.delenv("NEMOGATE_LIVE", raising=False)
+    monkeypatch.setenv("NEMOGATE_SPEND_LOG", str(tmp_path / "spend.jsonl"))
+    monkeypatch.setattr(cli, "is_live", lambda: True)
+    return cli
+
+
+def cli_argv(runs, editable, *extra):
+    return [
+        "--runs", str(runs), "--constraint", "C-001", "--task", "X1", "--editable", editable,
+        "--agents", "lead,worker", "--n", "3", "--yes", *extra,
+    ]  # fmt: skip
+
+
+def test_cli_refuses_an_editable_module_with_code_before_any_model_call(
+    tmp_path, monkeypatch, capsys
+):
+    cli = past_the_live_check(monkeypatch, tmp_path)
+    unused = object()  # a model or re-run that is reached fails the test
+    code = cli.main(
+        cli_argv(tmp_path, "refapp/team.py"),
+        planner_model=unused, writer_model=unused, rerun=unused,
+    )  # fmt: skip
+    assert code == 2
+    assert "not a prompt string" in capsys.readouterr().err
+
+
+def test_cli_says_an_editable_file_is_not_utf8(tmp_path, monkeypatch, capsys):
+    cli = past_the_live_check(monkeypatch, tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "prompts.md").write_bytes(b"Lead the team \xff\n")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", ".")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "seed")
+    monkeypatch.setattr(cli, "REPO_ROOT", repo.resolve())
+    unused = object()
+    code = cli.main(
+        cli_argv(tmp_path, str(repo / "prompts.md"), "--ledger", str(repo / "nemogate.yaml")),
+        planner_model=unused, writer_model=unused, rerun=unused,
+    )  # fmt: skip
+    assert code == 2
+    assert "UTF-8" in capsys.readouterr().err
+
+
+def test_cli_hands_the_named_variables_to_the_rerun(tmp_path, monkeypatch):
+    class Built(Exception):
+        pass
+
+    seen = {}
+
+    def build(**kwargs):  # stands in for the re-run's constructor, and stops the round there
+        seen.update(kwargs)
+        raise Built
+
+    cli = past_the_live_check(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli, "WorktreeRerun", build)
+    run_folder(tmp_path / "runs", "r-0", violated=True)
+    unused = object()
+    with pytest.raises(Built):
+        cli.main(
+            cli_argv(tmp_path / "runs", PROMPT_FILE, "--pass-env", "SOME_SEARCH_KEY"),
+            planner_model=unused, writer_model=unused,
+        )  # fmt: skip
+    assert seen["pass_env"] == ["SOME_SEARCH_KEY"]
+
+
 def test_cli_accepts_a_good_patch_and_keeps_its_branch(live_cli, tmp_path):
     code, rerun = live_cli("--n", "3", "--yes")
     assert code == 0 and rerun.discarded == 0
