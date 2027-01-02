@@ -1,7 +1,30 @@
-# Allow-list for every docker build run from the repo root: only what report/Dockerfile copies
-# enters the context, so .env, runs/ and the rest of the repo never do. (A root file, because the
-# classic builder ignores a per-Dockerfile ignore file.)
+# Allow-list for every docker build run from the repo root: only what ./Dockerfile and
+# report/Dockerfile copy enters the context, so .env, runs/ and the rest of the repo never do.
+# (One root file, because the classic builder ignores a per-Dockerfile ignore file.)
 *
+# report/Dockerfile
 !report/__init__.py
 !report/serve.py
 !results/site/
+# ./Dockerfile
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!config.yaml
+!nemogate.yaml
+!src/
+!examples/
+# Never, even inside an allowed folder (keep these last: a later line wins).
+**/.env*
+**/*.env
+**/__pycache__
+**/*.pyc
+**/runs
+**/*.sqlite*
+**/*.db
+**/checkpoints
+**/*heldout*
+**/*.pem
+**/*.key
+src/**/tests
