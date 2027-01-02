@@ -4,13 +4,17 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from langchain_core.messages import AIMessage
 
+from nemogate.common.llm import get_model
+from nemogate.repair.evidence import Evidence
 from nemogate.repair.guards import (
     GuardViolation,
     check_edits,
     check_prompt_modules,
     protected_reason,
 )
+from nemogate.repair.loop import repair_once, write_report
 from nemogate.repair.patch import Edit, Patch, apply_edits
 from nemogate.repair.worktree import WorktreeRerun, rerun_env
 
@@ -142,6 +146,41 @@ def test_a_malformed_character_is_a_guard_rejection():
         check("Delegate the work.", "Delegate the work. \ud800")
 
 
+def _answer(name: str, args: dict) -> AIMessage:
+    return AIMessage(content="", tool_calls=[{"name": name, "id": "s1", "args": args}])
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("app/prompts.py", 'LEAD_PROMPT = "You lead a team."\n'),
+        ("app/planner.md", "You lead a team.\n"),
+    ],
+    ids=["python", "markdown"],
+)
+def test_a_malformed_character_ends_the_round_as_a_rejection(tmp_path, monkeypatch, path, source):
+    # Through the whole loop: the retry and the summary both have to cope with what was rejected.
+    monkeypatch.delenv("NEMOGATE_LIVE", raising=False)
+    monkeypatch.setenv("NEMOGATE_SPEND_LOG", str(tmp_path / "spend.jsonl"))
+    evidence = Evidence(
+        constraint_id="C-001", rule="keep the rule", check_type="path_forbidden",
+        boundary="delegation:lead->worker", runs=3, violated=2, example_sent="a",
+        example_received="b",
+    )  # fmt: skip
+    choice = {"fix_id": "carry_rules", "agent": "lead", "rationale": "lost on the handoff"}
+    edit = {"file": path, "old_string": "a team.", "new_string": "a team. \ud800"}
+    result = repair_once(
+        evidence=evidence, baseline=[], files={path: source}, agents=["lead"],
+        planner_model=get_model("planner", stub_responses=[_answer("FixChoice", choice)]),
+        writer_model=get_model(
+            "sut", stub_responses=[_answer("EditList", {"edits": [edit]})] * 2
+        ),
+        rerun=lambda patch: pytest.fail("a rejected patch was re-run"),
+    )  # fmt: skip
+    write_report(result, tmp_path / "out")
+    assert not result.accepted and result.reason.startswith("guard:")
+
+
 def test_a_module_that_holds_code_is_refused_before_any_patch():
     check_prompt_modules({"app/prompts.py": MODULE, "app/planner.md": "def f(): pass\n"})
     with pytest.raises(GuardViolation, match="not a prompt string"):
@@ -263,6 +302,18 @@ def test_a_relative_spend_log_still_points_at_the_same_file(tmp_path, monkeypatc
     monkeypatch.setenv("NEMOGATE_SPEND_LOG", "runs/spend.jsonl")
     env = rerun_env(tmp_path / "config.yaml")
     assert env["NEMOGATE_SPEND_LOG"] == str(tmp_path / "runs" / "spend.jsonl")
+
+
+def test_a_spend_log_path_through_a_linked_folder_stays_the_same_file(tmp_path, monkeypatch):
+    # `link/..` is the link target's parent, not the folder that holds the link.
+    (tmp_path / "real" / "deep").mkdir(parents=True)
+    (tmp_path / "here").mkdir()
+    (tmp_path / "here" / "link").symlink_to(tmp_path / "real" / "deep")
+    (tmp_path / "real" / "spend.jsonl").write_text("the log\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path / "here")
+    monkeypatch.setenv("NEMOGATE_SPEND_LOG", "link/../spend.jsonl")
+    handed = Path(rerun_env(tmp_path / "config.yaml")["NEMOGATE_SPEND_LOG"])
+    assert handed.is_absolute() and handed.read_text(encoding="utf-8") == "the log\n"
 
 
 def test_a_variable_the_operator_names_is_passed_and_no_other(tmp_path, monkeypatch):

@@ -76,7 +76,8 @@ def rerun_env(config_file: Path, pass_env: Sequence[str] = ()) -> dict[str, str]
     allowed = _RERUN_ENV | _adapter_credentials(config_file) | set(pass_env)
     env = {name: value for name, value in os.environ.items() if name in allowed}
     if env.get(SPEND_LOG_ENV):  # the re-run starts elsewhere: keep it on the same log
-        env[SPEND_LOG_ENV] = os.path.abspath(env[SPEND_LOG_ENV])
+        # absolute() keeps "..", which after a linked folder is not what collapsing it gives
+        env[SPEND_LOG_ENV] = str(Path(env[SPEND_LOG_ENV]).absolute())
     return {**env, "NEMOGATE_LIVE": "1"}
 
 

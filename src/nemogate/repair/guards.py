@@ -177,6 +177,11 @@ def check_prompt_modules(files: Mapping[str, str]) -> None:
 def check_edits(edits: Sequence[Edit], files: Mapping[str, str]) -> None:
     """Each edit is checked against the text as left by the edits before it, which is exactly
     how apply_edits applies them, so overlapping edits cannot slip through."""
+    # First, so that no message below (and no report) carries a character that cannot be written.
+    try:
+        "".join(edit.file + edit.old_string + edit.new_string for edit in edits).encode("utf-8")
+    except UnicodeEncodeError:
+        raise GuardViolation("an edit holds a character that is not valid text") from None
     current = dict(files)
     added = 0
     for edit in edits:

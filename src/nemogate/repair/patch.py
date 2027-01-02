@@ -1,6 +1,7 @@
 """Super writes the patch as insert-only edits; the code applies them after the guards pass."""
 
 import difflib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -108,7 +109,9 @@ def write_patch(
     )
     if rejected is not None:
         edits, error = rejected
-        listed = EditList(edits=list(edits)).model_dump_json(indent=2)
+        # a rejected edit may hold a character that cannot be encoded: show it as "?"
+        shown = json.dumps(EditList(edits=list(edits)).model_dump(), indent=2, ensure_ascii=False)
+        listed = shown.encode("utf-8", "replace").decode("utf-8")
         hints = anchor_hints(edits, files)
         prompt += RETRY_PROMPT.format(error=error, edits=listed, hints=hints)
     return list(model.with_structured_output(EditList).invoke(prompt).edits)
