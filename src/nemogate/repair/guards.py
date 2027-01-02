@@ -5,7 +5,8 @@ closed off by: a protected-path denylist that no allowlist can override (ledger,
 pipeline code, tests, tasks and check scripts), an allowlist of editable files, insert-only
 edits checked in order (old text kept verbatim, once), a token ceiling on what a patch may add,
 and an append-only ledger. The re-run executes the patched files, so a patch may change prompt
-text only: Markdown, or the string values of a Python module that holds nothing but strings.
+text only: Markdown, or the string values of a Python module that holds nothing but strings. In
+Python the text already there must still decode to the same characters.
 """
 
 import ast
@@ -13,6 +14,7 @@ import io
 import tokenize
 from collections.abc import Iterable, Mapping, Sequence
 from itertools import accumulate
+from os.path import commonprefix
 from pathlib import PurePosixPath
 
 from nemogate.repair.patch import Edit
@@ -125,9 +127,19 @@ def _is_text(node: ast.expr) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, str)
 
 
-def _outside_prompts(path: str, source: str) -> list[bytes]:
-    """What a patch must leave byte for byte: `source` with every prompt string literal cut out,
-    then its comments, so that no comment can be added to drop a part of a prompt.
+# One prompt string: what it decodes to, and the prefix of each quoted fragment it is written as.
+_Prompt = tuple[str, list[str]]
+
+
+def _prefixes(literal: bytes) -> list[str]:
+    tokens = tokenize.tokenize(io.BytesIO(b"(" + literal + b")").readline)
+    return [t.string[: t.string.index(t.string[-1])] for t in tokens if t.type == tokenize.STRING]
+
+
+def _read_module(path: str, source: str) -> tuple[list[bytes], list[_Prompt]]:
+    """The prompt strings of `source`, and what a patch must leave byte for byte: `source` with
+    those literals cut out, then its comments, so that no comment can be added to drop a part of
+    a prompt.
 
     A prompt module is an optional docstring and `NAME = "text"` statements, nothing else, so no
     code sits next to the strings to use them. It is read the way an import reads it: as bytes,
@@ -147,7 +159,7 @@ def _outside_prompts(path: str, source: str) -> list[bytes]:
     if encoding != "utf-8":
         raise GuardViolation(f"{path} must stay plain UTF-8, not {encoding}")
     starts = [0, *accumulate(map(len, data.splitlines(keepends=True)))]
-    pieces, kept_from = [], 0
+    pieces, prompts, kept_from = [], [], 0
     for index, node in enumerate(body):
         if index == 0 and isinstance(node, ast.Expr) and _is_text(node.value):
             continue  # the docstring stays as it is
@@ -161,17 +173,55 @@ def _outside_prompts(path: str, source: str) -> list[bytes]:
                 'NAME = "text" statements can be patched'
             )
         value = node.value
-        pieces.append(data[kept_from : starts[value.lineno - 1] + value.col_offset])
+        start = starts[value.lineno - 1] + value.col_offset
+        pieces.append(data[kept_from:start])
         kept_from = starts[value.end_lineno - 1] + value.end_col_offset
+        prompts.append((value.value, _prefixes(data[start:kept_from])))
     pieces.append(data[kept_from:])
-    return pieces + [token.string.encode() for token in tokens if token.type == tokenize.COMMENT]
+    pieces += [token.string.encode() for token in tokens if token.type == tokenize.COMMENT]
+    return pieces, prompts
 
 
 def check_prompt_modules(files: Mapping[str, str]) -> None:
     """Refuse a Python file no patch could ever change, before a model is paid to try."""
     for path, source in files.items():
         if PurePosixPath(path.replace("\\", "/")).suffix == ".py":
-            _outside_prompts(path, source)
+            _read_module(path, source)
+
+
+def _nul_or_surrogates(text: str) -> int:
+    return sum(char == "\0" or "\ud800" <= char <= "\udfff" for char in text)
+
+
+def _one_run_added(old: str, new: str) -> bool:
+    """True if taking one run of characters out of `new` gives back `old`."""
+    head = len(commonprefix([old, new]))
+    tail = len(commonprefix([old[::-1], new[::-1]]))
+    return len(new) >= len(old) and head + tail >= len(old)
+
+
+def _check_insertion(path: str, before: str, after: str) -> None:
+    """`after` is `before` with one run of source text inserted. In each prompt string it may only
+    have added text: an inserted backslash, quote or prefix can change how the text that was
+    already there is read."""
+    kept, old_prompts = _read_module(path, before)
+    kept_after, new_prompts = _read_module(path, after)
+    if kept != kept_after:
+        raise GuardViolation(
+            f"the patch changes {path} outside its prompt strings; add text only inside the "
+            "quotes of a prompt string"
+        )
+    # the same bytes outside the strings means the same number of strings
+    for (old, old_prefixes), (new, new_prefixes) in zip(old_prompts, new_prompts, strict=True):
+        if old_prefixes != new_prefixes and any(old_prefixes + new_prefixes):
+            raise GuardViolation(f"the patch changes a string prefix in {path}; add plain text")
+        if not _one_run_added(old, new):
+            raise GuardViolation(
+                f"the patch changes how text already in {path} is read; do not add a backslash "
+                "in front of a word, or quotes that split a string"
+            )
+        if _nul_or_surrogates(new) > _nul_or_surrogates(old):
+            raise GuardViolation(f"the patch adds a NUL or surrogate character to {path}")
 
 
 def check_edits(edits: Sequence[Edit], files: Mapping[str, str]) -> None:
@@ -184,6 +234,7 @@ def check_edits(edits: Sequence[Edit], files: Mapping[str, str]) -> None:
         raise GuardViolation("an edit holds a character that is not valid text") from None
     current = dict(files)
     added = 0
+    insertions: list[tuple[str, str, str]] = []  # (path, text before, text after) of each run
     for edit in edits:
         if edit.file not in files:
             raise GuardViolation(f"{edit.file} is not one of the editable files")
@@ -200,21 +251,23 @@ def check_edits(edits: Sequence[Edit], files: Mapping[str, str]) -> None:
                 f"edits must be insert-only: new_string must keep old_string verbatim ({edit.file})"
             )
         _check_joins(edit, text)
-        current[edit.file] = text.replace(edit.old_string, edit.new_string, 1)
+        # The text added in front of old_string and behind it, applied one after the other.
+        cut = edit.new_string.index(edit.old_string)
+        front, back = edit.new_string[:cut], edit.new_string[cut + len(edit.old_string) :]
+        at = text.index(edit.old_string)
+        fronted = text[:at] + front + text[at:]
+        end = at + len(front) + len(edit.old_string)
+        current[edit.file] = fronted[:end] + back + fronted[end:]
+        insertions += [(edit.file, text, fronted), (edit.file, fronted, current[edit.file])]
         added += len(edit.new_string) - len(edit.old_string)
     if added > MAX_ADDED_TOKENS * CHARS_PER_TOKEN:
         raise GuardViolation(
             f"the patch adds about {added // CHARS_PER_TOKEN} tokens, over the token ceiling of "
             f"{MAX_ADDED_TOKENS}"
         )
-    for path in sorted({edit.file for edit in edits}):
-        if PurePosixPath(path.replace("\\", "/")).suffix != ".py":
-            continue
-        if _outside_prompts(path, files[path]) != _outside_prompts(path, current[path]):
-            raise GuardViolation(
-                f"the patch changes {path} outside its prompt strings; add text only inside the "
-                "quotes of a prompt string"
-            )
+    for path, before, after in insertions:
+        if PurePosixPath(path.replace("\\", "/")).suffix == ".py":
+            _check_insertion(path, before, after)
 
 
 def check_append_only(before: str, after: str) -> None:

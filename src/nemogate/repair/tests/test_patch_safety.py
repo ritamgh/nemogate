@@ -146,6 +146,72 @@ def test_a_malformed_character_is_a_guard_rejection():
         check("Delegate the work.", "Delegate the work. \ud800")
 
 
+# ---- existing prompt text keeps its meaning --------------------------------------------------
+
+# As source text: the prompts hold the two characters backslash-n, not a line break.
+ESCAPED = 'NOTE = "Tell them never to drop a rule.\\nReport back."\nRAW = r"Match \\d+ lines."\n'
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        # a backslash in front of a word turns its first letter into an escape
+        ("never", "\\never"),
+        ("never", "\\never, never"),
+        ('"Tell', 'r"Tell'),
+        ("never", '" r"never'),  # the rest of the text, escapes and all, turns raw
+        ("Match ", '" "Match '),  # ends the raw string early: the rest is no longer raw
+    ],
+    ids=["escape", "escape-then-the-word-again", "raw-prefix", "raw-fragment", "prefix-moved-away"],
+)
+def test_a_patch_that_changes_the_existing_text_is_rejected(old, new):
+    with pytest.raises(GuardViolation):
+        check(old, new, ESCAPED)
+
+
+@pytest.mark.parametrize(
+    "new",
+    [
+        'r"You write code. "',
+        'u"You write code. "',
+        '"You write code. " r"Keep every rule. "',
+    ],
+    ids=["raw", "unicode", "raw-fragment"],
+)
+def test_a_new_string_prefix_is_rejected_even_when_the_text_reads_the_same(new):
+    with pytest.raises(GuardViolation):
+        check('"You write code. "', new)
+
+
+@pytest.mark.parametrize(
+    "added",
+    ["\\0", "\\x00", "\\u0000", "\\N{NULL}", "\\ud800", "\\U0000dfff", "\\ud83d\\ude00"],
+    ids=["octal-nul", "hex-nul", "unicode-nul", "named-nul", "surrogate", "long-surrogate", "pair"],
+)
+def test_an_insert_that_decodes_to_nul_or_a_surrogate_is_rejected(added):
+    with pytest.raises(GuardViolation):
+        check("Delegate the work.", f"Delegate the work. {added}")
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("Report back.", 'Report back.\\nSay \\"done\\", then a tab\\t and \\U0001F600.'),
+        ("Report back.", "Report back. Café “quoted” ✓"),
+        ("Match ", "Match (\\w) and "),
+        ("to drop", "not, ever, to drop"),
+        ("drop a rule.", "drop a rule. Keep it."),
+    ],
+    ids=["escapes", "non-ascii", "inside-a-raw-string", "middle", "end-of-a-sentence"],
+)
+def test_an_insert_that_only_adds_text_is_accepted(old, new):
+    check(old, new, ESCAPED)
+
+
+def test_text_added_on_both_sides_of_the_anchor_is_accepted():
+    check("You lead a team.", "Read this first.\nYou lead a team.\nThen plan.")
+
+
 def _answer(name: str, args: dict) -> AIMessage:
     return AIMessage(content="", tool_calls=[{"name": name, "id": "s1", "args": args}])
 
