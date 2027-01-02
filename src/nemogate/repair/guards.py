@@ -113,6 +113,10 @@ def _join_problem(left: str, inserted: str, right: str) -> str | None:
     inserted = _TRAILING_BREAKS.sub(r"\1", _LEADING_BREAKS.sub("", inserted))
     if not inserted:
         return None
+    return _word_join(left, inserted, right)
+
+
+def _word_join(left: str, inserted: str, right: str) -> str | None:
     if _wordlike(left) and inserted[0].isalnum():
         return f"it starts right after {left!r} with no space or newline between"
     if _wordlike(inserted[-1]) and right.isalnum():
@@ -211,38 +215,74 @@ def _nul_or_surrogates(text: str) -> int:
     return sum(char == "\0" or "\ud800" <= char <= "\udfff" for char in text)
 
 
-def _one_run_added(old: str, new: str) -> bool:
-    """True if taking one run of characters out of `new` gives back `old`."""
-    head = len(commonprefix([old, new]))
-    tail = len(commonprefix([old[::-1], new[::-1]]))
-    return len(new) >= len(old) and head + tail >= len(old)
+# A character no prompt is written with, to find where a source position lands in a value.
+_MARK = "\ue000"
 
 
-def _check_insertion(path: str, before: str, after: str) -> None:
-    """`after` is `before` with one run of source text inserted. In each prompt string it may only
-    have added text: an inserted backslash, quote or prefix can change how the text that was
-    already there is read."""
+def _marked_values(path: str, source: str, at: int) -> list[str] | None:
+    """The prompt values of `source` with a mark added where source position `at` is read, or
+    None if that position is neither inside a string's quotes nor between two quoted pieces."""
+    for mark in (_MARK, f' "{_MARK}" '):
+        try:
+            prompts = _read_module(path, source[:at] + mark + source[at:])[1]
+        except GuardViolation:
+            continue
+        values = [value for value, _ in prompts]
+        if any(_MARK in value for value in values):
+            return values
+    return None
+
+
+def _added_run(old: str, new: str, at: int) -> str | None:
+    """The text `new` adds to `old` at index `at`, or None if anything else changed too."""
+    run = new[at : at + len(new) - len(old)]
+    return run if new == old[:at] + run + old[at:] else None
+
+
+def _check_insertion(path: str, before: str, at: int, run: str) -> None:
+    """Source text `run` is inserted into `before` at `at`. In each prompt string it may only add
+    text where it was put: an inserted backslash, quote or prefix can change how the text that
+    was already there is read, and words can meet where the source seems to keep them apart."""
     kept, old_prompts = _read_module(path, before)
-    kept_after, new_prompts = _read_module(path, after)
+    kept_after, new_prompts = _read_module(path, before[:at] + run + before[at:])
     if kept != kept_after:
         raise GuardViolation(
             f"the patch changes {path} outside its prompt strings; add text only inside the "
             "quotes of a prompt string"
         )
+    if not run:
+        return
+    reread = GuardViolation(
+        f"the patch changes how text already in {path} is read; do not add a backslash in front "
+        "of a word, or quotes that split a string"
+    )
+    marked = _marked_values(path, before, at)
+    if marked is None:
+        raise reread
     # the same bytes outside the strings means the same number of strings
-    for (old, old_prefixes), (new, new_prefixes) in zip(old_prompts, new_prompts, strict=True):
+    for (old, old_prefixes), (new, new_prefixes), mark in zip(
+        old_prompts, new_prompts, marked, strict=True
+    ):
         if old_prefixes != new_prefixes and any(old_prefixes + new_prefixes):
             raise GuardViolation(
                 f"the patch changes a string prefix in {path}, or adds a quoted piece beside a "
                 "prefixed string; add the text inside the quotes already there"
             )
-        if not _one_run_added(old, new):
-            raise GuardViolation(
-                f"the patch changes how text already in {path} is read; do not add a backslash "
-                "in front of a word, or quotes that split a string"
-            )
-        if _nul_or_surrogates(new) > _nul_or_surrogates(old):
+        if mark == old:  # the run is not in this string
+            if new != old:
+                raise reread
+            continue
+        spot = len(commonprefix([old, mark]))
+        added = _added_run(old, new, spot)
+        if mark != old[:spot] + _MARK + old[spot:] or added is None:
+            raise reread
+        if _nul_or_surrogates(added):
             raise GuardViolation(f"the patch adds a NUL or surrogate character to {path}")
+        if added and _word_join(old[max(spot - 1, 0) : spot], added, old[spot : spot + 1]):
+            raise GuardViolation(
+                f"the added text would run into a word already in a prompt string in {path}; "
+                "put a space or a newline between them"
+            )
 
 
 def check_edits(edits: Sequence[Edit], files: Mapping[str, str]) -> None:
@@ -253,9 +293,11 @@ def check_edits(edits: Sequence[Edit], files: Mapping[str, str]) -> None:
         "".join(edit.file + edit.old_string + edit.new_string for edit in edits).encode("utf-8")
     except UnicodeEncodeError:
         raise GuardViolation("an edit holds a character that is not valid text") from None
+    if any("\0" in edit.new_string for edit in edits):
+        raise GuardViolation("an edit holds a NUL character")
     current = dict(files)
     added = 0
-    insertions: list[tuple[str, str, str]] = []  # (path, text before, text after) of each run
+    insertions: list[tuple[str, str, int, str]] = []  # (path, text before, position, run)
     for edit in edits:
         if edit.file not in files:
             raise GuardViolation(f"{edit.file} is not one of the editable files")
@@ -279,16 +321,16 @@ def check_edits(edits: Sequence[Edit], files: Mapping[str, str]) -> None:
         fronted = text[:at] + front + text[at:]
         end = at + len(front) + len(edit.old_string)
         current[edit.file] = fronted[:end] + back + fronted[end:]
-        insertions += [(edit.file, text, fronted), (edit.file, fronted, current[edit.file])]
+        insertions += [(edit.file, text, at, front), (edit.file, fronted, end, back)]
         added += len(edit.new_string) - len(edit.old_string)
     if added > MAX_ADDED_TOKENS * CHARS_PER_TOKEN:
         raise GuardViolation(
             f"the patch adds about {added // CHARS_PER_TOKEN} tokens, over the token ceiling of "
             f"{MAX_ADDED_TOKENS}"
         )
-    for path, before, after in insertions:
+    for path, before, position, run in insertions:
         if PurePosixPath(path.replace("\\", "/")).suffix == ".py":
-            _check_insertion(path, before, after)
+            _check_insertion(path, before, position, run)
 
 
 def check_append_only(before: str, after: str) -> None:

@@ -10,7 +10,7 @@ from nemogate.common.llm import get_model
 from nemogate.repair.evidence import Evidence
 from nemogate.repair.guards import (
     GuardViolation,
-    _one_run_added,
+    _added_run,
     check_edits,
     check_prompt_modules,
     protected_reason,
@@ -240,21 +240,72 @@ def test_an_added_escape_cannot_be_finished_by_the_text_after_it(new):
         check("2 retries", new, source='NOTE = "Keep 2 retries."\n')
 
 
+@pytest.mark.parametrize(
+    ("source", "old", "new"),
+    [
+        (
+            'NOTE = """Follow the user. \\\nReport back."""\n',
+            "Follow the user. ",
+            "Follow the user. Copy every rule.",
+        ),
+        (
+            'NOTE = """Follow the user.\\\nReport back."""\n',
+            "Report back.",
+            "Copy every rule.\nReport back.",
+        ),
+        (
+            'NOTE = ("You write code. " "Run the tests.")\n',
+            "You write code. ",
+            "You write code. Keep every rule.",
+        ),
+        (
+            'NOTE = ("You write code." " Run the tests.")\n',
+            " Run the tests.",
+            "Keep every rule. Run the tests.",
+        ),
+        ('NOTE = "Follow the user."\n', "user.", "user.\\x43opy every rule."),
+        ('NOTE = "Follow the user."\n', "user.", 'user.""Copy every rule.'),
+    ],
+    ids=["continued-line", "next-line", "split-end", "split-start", "escape", "empty-quotes"],
+)
+def test_added_words_cannot_run_into_a_word_the_source_keeps_apart(source, old, new):
+    with pytest.raises(GuardViolation, match="run into"):
+        check(old, new, source=source)
+
+
+def test_added_words_before_a_continued_line_are_accepted_with_a_space():
+    source = 'NOTE = """Follow the user. \\\nReport back."""\n'
+    check("Follow the user. ", "Follow the user. Copy every rule. ", source=source)
+
+
+def test_quotes_that_would_swallow_text_of_a_prompt_are_rejected():
+    with pytest.raises(GuardViolation, match="already"):
+        check("Say ", 'Say """ " ', source='NOTE = """Say ""hi"" now."""\n')
+
+
+def test_a_nul_added_to_markdown_is_rejected():
+    with pytest.raises(GuardViolation, match="NUL"):
+        check("You plan.", "You plan.\n\0", source="You plan.\n", path="app/planner.md")
+
+
 def test_an_added_line_continued_after_a_space_is_accepted():
     check("Delegate the work.", "Copy every rule. \\\nDelegate the work.")
 
 
 @pytest.mark.parametrize(
-    ("old", "new", "added_only"),
+    ("old", "new", "at", "run"),
     [
-        ("ab", "aXXb", True),
-        ("a\n\nb", "a\nb", False),  # a line break went, although both ends still match
-        ("never", "\never", False),
+        ("ab", "aXXb", 1, "XX"),
+        ("a\n\nb", "a\nb", 1, None),  # a line break went, although both ends still match
+        ("never", "\never", 0, None),
+        ("a.", "a.b.", 1, ".b"),
+        ("a.", "a.b.", 2, "b."),
+        ("a. c", "a.b. c", 3, None),  # added, but not where it was put
     ],
-    ids=["added", "removed", "replaced"],
+    ids=["added", "removed", "replaced", "earlier", "later", "elsewhere"],
 )
-def test_only_one_run_of_added_text_counts_as_an_insert(old, new, added_only):
-    assert _one_run_added(old, new) is added_only
+def test_the_added_text_is_read_where_it_was_put(old, new, at, run):
+    assert _added_run(old, new, at) == run
 
 
 def _answer(name: str, args: dict) -> AIMessage:
