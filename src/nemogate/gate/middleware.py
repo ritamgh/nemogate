@@ -110,6 +110,16 @@ def repin(text: str, sub: str, constraints: Sequence[Constraint]) -> str:
     return text + REPIN.format(rules="\n".join(f"- {rule}" for rule in rules))
 
 
+def _recorded_path(path: str, root: str | None) -> str:
+    """`path` repo-relative. The file tools put a missing leading "/" back, so "repo/x" under the
+    root "/repo" is "/repo/x": it is recorded as x."""
+    if root is not None:
+        rooted = repo_relative("/" + virtual_path(path), root)
+        if not rooted.startswith("/"):
+            return rooted
+    return repo_relative(path, root)
+
+
 def _message(result: Any) -> ToolMessage | None:
     if isinstance(result, ToolMessage):
         return result
@@ -225,7 +235,7 @@ class GateMiddleware(AgentMiddleware):
     def _recorded_args(self, args: dict) -> dict:
         out = dict(args)
         if isinstance(out.get(PATH_ARG), str):
-            out[PATH_ARG] = repo_relative(out[PATH_ARG], self._ledger.app.repo_root)
+            out[PATH_ARG] = _recorded_path(out[PATH_ARG], self._ledger.app.repo_root)
         return out
 
     def _repinned(self, sub: str, text: str) -> str:
@@ -417,6 +427,28 @@ def virtual_path(path: str) -> str:
     return posixpath.normpath("/" + path.replace("\\", "/")).lstrip("/") or "."
 
 
+def path_readings(value: str, root: str | None) -> list[str]:
+    """Every repo-relative path a file tool may act on when given `value`. The guard does not know
+    the backend's mode, so it takes both readings, and a rule is broken if any of them breaks it.
+
+    - As written, resolved: a host path, or one relative to the working directory.
+    - virtual_mode=True: a leading "/" is the repo root, by name and where symlinks lead.
+    - virtual_mode=False: the file tools add a leading "/" and that host path is used, by name,
+      as the entry a delete removes (folders resolved, a final symlink not) and where it leads."""
+    virtual = virtual_path(value)
+    host = posixpath.join("/", "" if virtual == "." else virtual)
+    folder, name = posixpath.split(host)
+    readings = [
+        resolve_path(value, root),
+        virtual,
+        resolve_path(virtual, root),
+        repo_relative(host, os.path.realpath(root if root is not None else os.getcwd())),
+        repo_relative(posixpath.join(resolve_path(folder, root), name), None),
+        resolve_path(host, root),
+    ]
+    return list(dict.fromkeys(readings))
+
+
 MAX_PATH_SEGMENTS = 256  # a longer path is blocked: fail closed, and the glob walk stays cheap
 MAX_PATH_CHARS = 4096  # so is a longer string: checked before any path work, which is not free
 
@@ -499,7 +531,7 @@ def _deletes_protected_parent(
             continue  # outside the repo; the virtual reading of the same call is checked too
         if _is_plain_file(path, root):
             # Nothing lies below a file: only a direct match counts. The oracle's own check ran
-            # already; this adds `**/x` matching a root-level x, which fnmatch misses.
+            # already; this adds `*/x` matching a root-level x, which the oracle does not.
             if glob_matches(check.glob, "/" + path):
                 return True
             continue
@@ -690,8 +722,7 @@ class GuardMiddleware(AgentMiddleware):
     def _path_calls(self, raw: ToolCall, agent: str) -> list[ToolCall]:
         """The call as a path_forbidden rule reads it: a file tool (a built-in, or one the rules
         file maps), named as the built-in tool of its operation, once per path and once per way a
-        path can be read: resolved on the filesystem, and as a Deep Agents virtual path (the
-        leading "/" is the repo root, so "/docs/x" is docs/x). A rule is broken if any breaks it.
+        path can be read (path_readings). A rule is broken if any reading breaks it.
         """
         info = self._file_tool(raw.tool)
         if info is None:
@@ -703,9 +734,7 @@ class GuardMiddleware(AgentMiddleware):
         paths = [
             {PATH_ARG: p}
             for value in values
-            for p in dict.fromkeys(
-                [resolve_path(value, self._ledger.app.repo_root), virtual_path(value)]
-            )
+            for p in path_readings(value, self._ledger.app.repo_root)
         ]
         return [
             self._writer.preview(ToolCall, step=1, agent=agent, tool=tool, args=args)

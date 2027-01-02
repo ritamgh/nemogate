@@ -171,7 +171,9 @@ A mapped tool's path argument may be a string or a list of strings; anything els
 
 **Limits you should know.**
 - Deep Agents apps only.
-- Globs are relative to the process working directory, so run the app from the project root. An absolute path to the same file is matched too.
+- Globs are relative to the process working directory, so run the app from the project root. A leading `**/` also matches at the root itself, so `**/.env` covers `.env`.
+- The guard does not know your backend's `virtual_mode`, so it reads every file path both ways: `/x` as `x` in the project, and as a path on the machine (also without its leading `/`, which the file tools add back). Symlinks are followed in both. A path that either reading puts under a rule is blocked.
+- Symlinks are resolved on the path a call names, not inside the glob. If a protected name is itself a symlink (`secrets` pointing to `vault`), a write to `vault/...` is not blocked: add a rule for the target too.
 - Path matching is case-sensitive and does not normalise Unicode. On a case-insensitive filesystem (the macOS default) a different case reaches the same file: add a rule per spelling, or run on Linux.
 - A delete of a folder is blocked when something below it could match a `path_forbidden` glob. This includes an absolute path to a parent of the project root, and `/`. A path that exists and is a plain file is matched directly only.
 - It blocks the file tools it knows (`write_file`, `edit_file`, `delete`) and tools you map under `tools:`. Shell and execute commands are not parsed, so a rule can be bypassed through a shell tool.
