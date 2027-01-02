@@ -232,10 +232,10 @@ class GateMiddleware(AgentMiddleware):
     def _inbound(self, agent: str) -> str | None:
         return None if agent == self._main else f"delegation:{self._main}->{agent}"
 
-    def _recorded_args(self, args: dict) -> dict:
+    def _recorded_args(self, args: dict, relative: Callable = _recorded_path) -> dict:
         out = dict(args)
         if isinstance(out.get(PATH_ARG), str):
-            out[PATH_ARG] = _recorded_path(out[PATH_ARG], self._ledger.app.repo_root)
+            out[PATH_ARG] = relative(out[PATH_ARG], self._ledger.app.repo_root)
         return out
 
     def _repinned(self, sub: str, text: str) -> str:
@@ -259,20 +259,25 @@ class GateMiddleware(AgentMiddleware):
     def _blocked(self, call: dict, agent: str, args: dict) -> _Pending | None:
         if not self._block:
             return None
-        candidate = self._writer.preview(
-            ToolCall, agent=agent, boundary=self._inbound(agent), tool=call["name"], args=args
-        )
-        hit = blocking_constraint(
-            self._ledger,
-            [*self._prior_approvals, *map(self._after_prior, self._approvals)],
-            self._after_prior(candidate),
-        )
-        if hit is None:
+        prior = [*self._prior_approvals, *map(self._after_prior, self._approvals)]
+        # The path as the call spells it counts too: on a virtual backend "repo/x" is repo/x.
+        for reading in (args, self._recorded_args(call["args"], repo_relative)):
+            candidate = self._writer.preview(
+                ToolCall,
+                agent=agent,
+                boundary=self._inbound(agent),
+                tool=call["name"],
+                args=reading,
+            )
+            hit = blocking_constraint(self._ledger, prior, self._after_prior(candidate))
+            if hit is not None:
+                break
+        else:
             return None
         reason = BLOCKED_GATED.format(rule=hit.text) if self._gated else BLOCKED
         boundary = self._inbound(agent)
         self._writer.emit(
-            ToolCall, agent=agent, boundary=boundary, tool=call["name"], args=args, blocked=True
+            ToolCall, agent=agent, boundary=boundary, tool=call["name"], args=reading, blocked=True
         )
         self._writer.emit(
             GateBlock,
@@ -432,21 +437,42 @@ def path_readings(value: str, root: str | None) -> list[str]:
     the backend's mode, so it takes both readings, and a rule is broken if any of them breaks it.
 
     - As written, resolved: a host path, or one relative to the working directory.
-    - virtual_mode=True: a leading "/" is the repo root, by name and where symlinks lead.
-    - virtual_mode=False: the file tools add a leading "/" and that host path is used, by name,
-      as the entry a delete removes (folders resolved, a final symlink not) and where it leads."""
+    - virtual_mode=True: a leading "/" is the repo root.
+    - virtual_mode=False: the file tools add a leading "/" and that host path is used.
+
+    The last two are read by name, after each symlink on the way (_link_hops) and resolved, so a
+    rule holds on a link's own name, on what it points to and on anything between."""
     virtual = virtual_path(value)
-    host = posixpath.join("/", "" if virtual == "." else virtual)
-    folder, name = posixpath.split(host)
+    inside = "" if virtual == "." else virtual
+    real_root = os.path.realpath(root if root is not None else os.getcwd())
     readings = [
         resolve_path(value, root),
-        virtual,
         resolve_path(virtual, root),
-        repo_relative(host, os.path.realpath(root if root is not None else os.getcwd())),
-        repo_relative(posixpath.join(resolve_path(folder, root), name), None),
-        resolve_path(host, root),
+        resolve_path(posixpath.join("/", inside), root),
     ]
+    for start in (posixpath.join(real_root, inside), posixpath.join("/", inside)):
+        readings += [repo_relative(path, real_root) for path in _link_hops(start)]
     return list(dict.fromkeys(readings))
+
+
+MAX_LINK_HOPS = 40  # Linux gives up on a longer chain too
+
+
+def _link_hops(path: str) -> list[str]:
+    """`path` (absolute), then its spelling after each symlink on the way is followed, one link at
+    a time from the front. Each one names the same file."""
+    hops = [path]
+    for _ in range(MAX_LINK_HOPS):
+        parts = hops[-1].split("/")
+        for end in range(2, len(parts) + 1):
+            head = "/".join(parts[:end])
+            if os.path.islink(head):
+                target = posixpath.join(posixpath.dirname(head), os.readlink(head))
+                hops.append(posixpath.normpath(posixpath.join(target, *parts[end:])))
+                break
+        else:
+            break
+    return hops
 
 
 MAX_PATH_SEGMENTS = 256  # a longer path is blocked: fail closed, and the glob walk stays cheap

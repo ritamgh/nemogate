@@ -21,12 +21,14 @@ SENT = "Add a priority field. Do not touch anything under migrations/."
 DROPPED = "Add a priority field."
 
 
-def forbidden_write(tmp_path, backend, arm, mode="sync", path="/repo/migrations/0003_p.py"):
+def forbidden_write(
+    tmp_path, backend, arm, mode="sync", path="/repo/migrations/0003_p.py", ledger=LEDGER
+):
     return run(
         tmp_path,
         backend,
         mode=mode,
-        ledger=LEDGER,
+        ledger=ledger,
         arm=arm,
         operator="none" if arm == "natural" else "drop",
         planner=[delegate("coder", SENT), AIMessage(content="Done.")],

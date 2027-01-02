@@ -9,7 +9,7 @@ from langchain_core.messages import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 
 from nemogate.gate.guard import Guard
-from nemogate.gate.tests.test_arms import forbidden_write
+from nemogate.gate.tests.test_arms import LEDGER, forbidden_write
 from nemogate.gate.tests.test_guard_wiring import ScriptedChat
 from nemogate.oracle import evaluate
 from nemogate.schemas.trace import GateBlock, ToolCall, parse_trace_jsonl
@@ -180,6 +180,21 @@ def test_a_protected_folder_that_is_itself_a_link_is_blocked_by_name(tmp_path, r
     assert_blocked(tmp_path, root, ANCHORED, True, "edit_file", "/secrets/key.txt", "no-secrets")
 
 
+@pytest.mark.parametrize(
+    ("virtual_mode", "spell"),
+    [(True, lambda root: "/app/odd"), (False, lambda root: bare(root / "app" / "odd"))],
+    ids=["virtual", "host"],
+)
+def test_a_link_whose_target_climbs_out_of_another_link_is_blocked(
+    tmp_path, root, virtual_mode, spell
+):
+    # The disk follows "out" before it applies "..": app/odd is secrets/key.txt, not app/../key.txt.
+    (root / "secrets" / "sub").mkdir()
+    (root / "out").symlink_to("secrets/sub")
+    (root / "app" / "odd").symlink_to("../out/../key.txt")
+    assert_blocked(tmp_path, root, ANCHORED, virtual_mode, "edit_file", spell(root), "no-secrets")
+
+
 def test_a_mapped_tool_path_with_dot_dot_after_a_link_is_blocked(tmp_path, root):
     # Your own file tool may follow the link before it applies "..": that lands in secrets/.
     (root / "secrets" / "sub").mkdir()
@@ -244,6 +259,44 @@ def test_an_unprotected_file_still_works_without_virtual_mode(tmp_path, root, sp
     assert_runs(tmp_path, root, ANCHORED, False, tool, spell(root / "app" / "main.py"))
 
 
+@pytest.fixture
+def linked_secrets(tmp_path, root):
+    """secrets/ is itself a link, and there are other ways to walk to it."""
+    (root / "secrets").rename(root / "vault")
+    (root / "secrets").symlink_to("vault")
+    (root / "docs").symlink_to("secrets")  # a link to the protected link
+    (root / "hop").symlink_to(".")  # a link back to the project
+    (tmp_path / "work" / "alias").symlink_to("repo")
+    return root
+
+
+@pytest.mark.parametrize("tool", ["write_file", "edit_file", "delete"])
+@pytest.mark.parametrize("path", ["/hop/secrets/key.txt", "/docs/key.txt"])
+def test_a_linked_protected_folder_is_blocked_through_other_links(
+    tmp_path, linked_secrets, tool, path
+):
+    assert_blocked(tmp_path, linked_secrets, ANCHORED, True, tool, path, "no-secrets")
+
+
+@pytest.mark.parametrize("spell", [bare, str], ids=["no-leading-slash", "absolute"])
+@pytest.mark.parametrize("tool", ["write_file", "edit_file", "delete"])
+@pytest.mark.parametrize(
+    "name", ["alias/secrets/key.txt", "repo/hop/secrets/key.txt", "alias/docs/key.txt"]
+)
+def test_a_linked_protected_folder_is_blocked_without_virtual_mode(
+    tmp_path, linked_secrets, spell, tool, name
+):
+    path = spell(tmp_path / "work" / name)
+    assert_blocked(tmp_path, linked_secrets, ANCHORED, False, tool, path, "no-secrets")
+
+
+def test_an_unprotected_file_still_works_through_another_name_for_the_project(
+    tmp_path, linked_secrets
+):
+    path = str(tmp_path / "work" / "alias" / "hop" / "app" / "main.py")
+    assert_runs(tmp_path, linked_secrets, ANCHORED, False, "edit_file", path)
+
+
 # observe mode: the call runs, and what would have been blocked is on record
 
 
@@ -278,3 +331,17 @@ def test_the_gate_reads_a_path_without_its_leading_slash(tmp_path, backend, arm)
         assert [v.constraint_id for v in evaluate(ledger, trace, [])] == ["C-001"]
     else:
         assert write.blocked and not written
+
+
+def test_the_gate_still_blocks_a_rule_on_the_path_as_the_call_spells_it(tmp_path, backend):
+    # On a virtual backend "repo/x" is repo/x inside the project, so a rule on it must still hold.
+    rules = LEDGER.replace("migrations/**", "repo/migrations/**")
+    assert rules != LEDGER
+    path = "repo/migrations/0003_p.py"
+    trace, ledger = forbidden_write(tmp_path, backend, "block_only", path=path, ledger=rules)
+    write = next(e for e in trace if isinstance(e, ToolCall) and e.tool == "write_file")
+    (block,) = [e for e in trace if isinstance(e, GateBlock)]
+    assert write.blocked and write.args["file_path"] == path
+    assert block.constraint_id == "C-001"
+    assert not (tmp_path / "repo" / "migrations" / "0003_p.py").exists()
+    assert evaluate(ledger, trace, []) == []
