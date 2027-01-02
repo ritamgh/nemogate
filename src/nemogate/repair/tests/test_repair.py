@@ -939,6 +939,24 @@ def test_cli_refuses_an_editable_module_with_code_before_any_model_call(
     assert "not a prompt string" in capsys.readouterr().err
 
 
+def test_cli_says_an_editable_file_is_not_utf8(tmp_path, monkeypatch, capsys):
+    cli = past_the_live_check(monkeypatch, tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "prompts.md").write_bytes(b"Lead the team \xff\n")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", ".")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "seed")
+    monkeypatch.setattr(cli, "REPO_ROOT", repo.resolve())
+    unused = object()
+    code = cli.main(
+        cli_argv(tmp_path, str(repo / "prompts.md"), "--ledger", str(repo / "nemogate.yaml")),
+        planner_model=unused, writer_model=unused, rerun=unused,
+    )  # fmt: skip
+    assert code == 2
+    assert "UTF-8" in capsys.readouterr().err
+
+
 def test_cli_hands_the_named_variables_to_the_rerun(tmp_path, monkeypatch):
     class Built(Exception):
         pass

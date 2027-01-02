@@ -102,6 +102,9 @@ def main(
     except GuardViolation as exc:
         print(f"refusing: {exc}", file=sys.stderr)
         return 2
+    except UnicodeDecodeError:
+        print("refusing: every --editable file must be UTF-8 text", file=sys.stderr)
+        return 2
     except ValueError:
         print(f"refusing: every path must be inside the repository ({REPO_ROOT}); run from "
               "its root", file=sys.stderr)  # fmt: skip
