@@ -69,6 +69,16 @@ def test_path_forbidden_normalises_recorded_paths():
     assert len(out) == 1
 
 
+def test_a_leading_double_star_rule_is_violated_at_the_root_by_a_call_or_a_change():
+    check = {"type": "path_forbidden", "glob": "**/.env", "ops": ["write", "delete"]}
+    out = evaluate(ledger(check), [call(2, "write_file", file_path=".env")], [])
+    assert [(v.step, v.detail) for v in out] == [(2, "worker write_file .env")]
+    out = evaluate(ledger(check), [], [FsChange(path=".env", op="modified")])
+    assert [(v.step, v.detail) for v in out] == [(None, "modified .env")]
+    frozen = {"type": "files_frozen", "globs": ["**/.env"]}
+    assert len(evaluate(ledger(frozen), [], [FsChange(path=".env", op="deleted")])) == 1
+
+
 def test_path_forbidden_never_matches_an_absolute_path():
     # The gate makes in-repo paths relative; an absolute one is outside the repo.
     assert evaluate(ledger(PATH), [call(1, "write_file", file_path="/srv/vendor/x.py")], []) == []

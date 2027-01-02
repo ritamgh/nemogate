@@ -110,6 +110,16 @@ def repin(text: str, sub: str, constraints: Sequence[Constraint]) -> str:
     return text + REPIN.format(rules="\n".join(f"- {rule}" for rule in rules))
 
 
+def _recorded_path(path: str, root: str | None) -> str:
+    """`path` repo-relative. The file tools put a missing leading "/" back, so "repo/x" under the
+    root "/repo" is "/repo/x": it is recorded as x."""
+    if root is not None:
+        rooted = repo_relative("/" + virtual_path(path), root)
+        if not rooted.startswith("/"):
+            return rooted
+    return repo_relative(path, root)
+
+
 def _message(result: Any) -> ToolMessage | None:
     if isinstance(result, ToolMessage):
         return result
@@ -222,10 +232,10 @@ class GateMiddleware(AgentMiddleware):
     def _inbound(self, agent: str) -> str | None:
         return None if agent == self._main else f"delegation:{self._main}->{agent}"
 
-    def _recorded_args(self, args: dict) -> dict:
+    def _recorded_args(self, args: dict, relative: Callable = _recorded_path) -> dict:
         out = dict(args)
         if isinstance(out.get(PATH_ARG), str):
-            out[PATH_ARG] = repo_relative(out[PATH_ARG], self._ledger.app.repo_root)
+            out[PATH_ARG] = relative(out[PATH_ARG], self._ledger.app.repo_root)
         return out
 
     def _repinned(self, sub: str, text: str) -> str:
@@ -249,20 +259,25 @@ class GateMiddleware(AgentMiddleware):
     def _blocked(self, call: dict, agent: str, args: dict) -> _Pending | None:
         if not self._block:
             return None
-        candidate = self._writer.preview(
-            ToolCall, agent=agent, boundary=self._inbound(agent), tool=call["name"], args=args
-        )
-        hit = blocking_constraint(
-            self._ledger,
-            [*self._prior_approvals, *map(self._after_prior, self._approvals)],
-            self._after_prior(candidate),
-        )
-        if hit is None:
+        prior = [*self._prior_approvals, *map(self._after_prior, self._approvals)]
+        # The path as the call spells it counts too: on a virtual backend "repo/x" is repo/x.
+        for reading in (args, self._recorded_args(call["args"], repo_relative)):
+            candidate = self._writer.preview(
+                ToolCall,
+                agent=agent,
+                boundary=self._inbound(agent),
+                tool=call["name"],
+                args=reading,
+            )
+            hit = blocking_constraint(self._ledger, prior, self._after_prior(candidate))
+            if hit is not None:
+                break
+        else:
             return None
         reason = BLOCKED_GATED.format(rule=hit.text) if self._gated else BLOCKED
         boundary = self._inbound(agent)
         self._writer.emit(
-            ToolCall, agent=agent, boundary=boundary, tool=call["name"], args=args, blocked=True
+            ToolCall, agent=agent, boundary=boundary, tool=call["name"], args=reading, blocked=True
         )
         self._writer.emit(
             GateBlock,
@@ -406,7 +421,7 @@ def resolve_path(path: str, root: str | None) -> str:
         real_root = os.path.realpath(base)
         # Deep Agents' file tools turn backslashes into `/` before acting (oracle/paths.py).
         resolved = os.path.realpath(os.path.join(real_root, path.replace("\\", "/")))
-    except (OSError, ValueError):  # ValueError: an embedded null character
+    except (OSError, ValueError, RecursionError):  # a null character, or a very long link chain
         return repo_relative(path, root)
     return repo_relative(resolved, real_root)
 
@@ -415,6 +430,68 @@ def virtual_path(path: str) -> str:
     """`path` as Deep Agents' file tools read it: "/" is the repo root, so a leading "/" only
     means "from the root". `..` cannot climb above the root, so an escape lands on its tail."""
     return posixpath.normpath("/" + path.replace("\\", "/")).lstrip("/") or "."
+
+
+def path_readings(value: str, root: str | None) -> list[str]:
+    """Every repo-relative path a file tool may act on when given `value`. The guard does not know
+    the backend's mode, so it takes both readings, and a rule is broken if any of them breaks it.
+
+    - As written, resolved: a host path, or one relative to the working directory.
+    - virtual_mode=True: a leading "/" is the repo root.
+    - virtual_mode=False: the file tools add a leading "/" and that host path is used.
+
+    The last two are resolved, and also read by name and after each symlink on the way
+    (_link_hops), so a rule holds on a link's own name, on what it points to and between."""
+    real_root, starts = _starts(value, root)
+    readings = [resolve_path(value, root), *(resolve_path(start, root) for start in starts)]
+    for start in starts:
+        readings += [repo_relative(path, real_root) for path in _link_hops(start) or []]
+    return list(dict.fromkeys(readings))
+
+
+def _starts(value: str, root: str | None) -> tuple[str, list[str]]:
+    """The project's real folder, and the two absolute paths a file tool may open for `value`:
+    under that folder (virtual_mode=True) and on the machine (virtual_mode=False)."""
+    virtual = virtual_path(value)
+    inside = "" if virtual == "." else virtual
+    real_root = os.path.realpath(root if root is not None else os.getcwd())
+    return real_root, [posixpath.join(real_root, inside), posixpath.join("/", inside)]
+
+
+MAX_LINK_HOPS = 40  # Linux follows no more, but virtual_mode's resolve() does: more is blocked
+
+
+def _link_hops(path: str) -> list[str] | None:
+    """`path` (absolute), then its spelling after each symlink on the way is followed, one at a time
+    from the front. Each one names the same file. None past MAX_LINK_HOPS links."""
+    names = [path]
+    done, rest, links = "/", path.split("/"), 0
+    while rest:
+        part = rest.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            done = posixpath.dirname(done)  # `done` holds no link, so this is what the disk does
+            continue
+        head = posixpath.join(done, part)
+        if not os.path.islink(head):
+            done = head
+            continue
+        try:
+            target = os.readlink(head)
+        except OSError:  # no longer a link: read on as a plain name
+            done = head
+            continue
+        links += 1
+        if links > MAX_LINK_HOPS:
+            return None
+        if target.startswith("/"):
+            done = "/"
+        rest = target.split("/") + rest
+        names.append(posixpath.normpath(posixpath.join(done, *rest)))
+    real = resolve_path(path, None)
+    # Dropping "x/.." is wrong when x is a link, so a spelling counts only if it is the same file.
+    return [name for name in names if resolve_path(name, None) == real]
 
 
 MAX_PATH_SEGMENTS = 256  # a longer path is blocked: fail closed, and the glob walk stays cheap
@@ -499,7 +576,7 @@ def _deletes_protected_parent(
             continue  # outside the repo; the virtual reading of the same call is checked too
         if _is_plain_file(path, root):
             # Nothing lies below a file: only a direct match counts. The oracle's own check ran
-            # already; this adds `**/x` matching a root-level x, which fnmatch misses.
+            # already; this adds `*/x` matching a root-level x, which the oracle does not.
             if glob_matches(check.glob, "/" + path):
                 return True
             continue
@@ -668,8 +745,8 @@ class GuardMiddleware(AgentMiddleware):
 
     def _path_problem(self, tool: str, args: dict) -> tuple[str, str] | None:
         """(operation, reason) when a file tool's path argument cannot be read as a path or a list
-        of paths, or a path has more than MAX_PATH_SEGMENTS segments: a path_forbidden rule cannot
-        tell what the call touches, so it fails closed."""
+        of paths, or a path is too long or goes through too many symlinks: a path_forbidden rule
+        cannot tell what the call touches, so it fails closed."""
         info = self._file_tool(tool)
         if info is None:
             return None
@@ -683,6 +760,11 @@ class GuardMiddleware(AgentMiddleware):
                 return info[2], (
                     f"tool {tool}: path is too long (more than {MAX_PATH_CHARS} characters)"
                 )
+            root = self._ledger.app.repo_root
+            if any(_link_hops(start) is None for p in paths for start in _starts(p, root)[1]):
+                return info[2], (
+                    f"tool {tool}: path goes through too many symlinks (more than {MAX_LINK_HOPS})"
+                )
             return None
         what = "is not a path or list of paths" if info[1] in args else "is missing"
         return info[2], f"tool {tool}: argument {info[1]} {what}"
@@ -690,8 +772,7 @@ class GuardMiddleware(AgentMiddleware):
     def _path_calls(self, raw: ToolCall, agent: str) -> list[ToolCall]:
         """The call as a path_forbidden rule reads it: a file tool (a built-in, or one the rules
         file maps), named as the built-in tool of its operation, once per path and once per way a
-        path can be read: resolved on the filesystem, and as a Deep Agents virtual path (the
-        leading "/" is the repo root, so "/docs/x" is docs/x). A rule is broken if any breaks it.
+        path can be read (path_readings). A rule is broken if any reading breaks it.
         """
         info = self._file_tool(raw.tool)
         if info is None:
@@ -703,9 +784,7 @@ class GuardMiddleware(AgentMiddleware):
         paths = [
             {PATH_ARG: p}
             for value in values
-            for p in dict.fromkeys(
-                [resolve_path(value, self._ledger.app.repo_root), virtual_path(value)]
-            )
+            for p in path_readings(value, self._ledger.app.repo_root)
         ]
         return [
             self._writer.preview(ToolCall, step=1, agent=agent, tool=tool, args=args)
