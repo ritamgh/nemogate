@@ -421,7 +421,7 @@ def resolve_path(path: str, root: str | None) -> str:
         real_root = os.path.realpath(base)
         # Deep Agents' file tools turn backslashes into `/` before acting (oracle/paths.py).
         resolved = os.path.realpath(os.path.join(real_root, path.replace("\\", "/")))
-    except (OSError, ValueError):  # ValueError: an embedded null character
+    except (OSError, ValueError, RecursionError):  # a null character, or a very long link chain
         return repo_relative(path, root)
     return repo_relative(resolved, real_root)
 
@@ -440,26 +440,33 @@ def path_readings(value: str, root: str | None) -> list[str]:
     - virtual_mode=True: a leading "/" is the repo root.
     - virtual_mode=False: the file tools add a leading "/" and that host path is used.
 
-    The last two are read by name and after each symlink on the way (_link_hops), so a rule holds
-    on a link's own name, on what it points to and on anything between."""
-    virtual = virtual_path(value)
-    inside = "" if virtual == "." else virtual
-    real_root = os.path.realpath(root if root is not None else os.getcwd())
-    readings = [resolve_path(value, root)]
-    for start in (posixpath.join(real_root, inside), posixpath.join("/", inside)):
-        readings += [repo_relative(path, real_root) for path in _link_hops(start)]
+    The last two are resolved, and also read by name and after each symlink on the way
+    (_link_hops), so a rule holds on a link's own name, on what it points to and between."""
+    real_root, starts = _starts(value, root)
+    readings = [resolve_path(value, root), *(resolve_path(start, root) for start in starts)]
+    for start in starts:
+        readings += [repo_relative(path, real_root) for path in _link_hops(start) or []]
     return list(dict.fromkeys(readings))
 
 
-MAX_LINK_HOPS = 40  # Linux gives up on a longer chain too
+def _starts(value: str, root: str | None) -> tuple[str, list[str]]:
+    """The project's real folder, and the two absolute paths a file tool may open for `value`:
+    under that folder (virtual_mode=True) and on the machine (virtual_mode=False)."""
+    virtual = virtual_path(value)
+    inside = "" if virtual == "." else virtual
+    real_root = os.path.realpath(root if root is not None else os.getcwd())
+    return real_root, [posixpath.join(real_root, inside), posixpath.join("/", inside)]
 
 
-def _link_hops(path: str) -> list[str]:
+MAX_LINK_HOPS = 40  # Linux follows no more, but virtual_mode's resolve() does: more is blocked
+
+
+def _link_hops(path: str) -> list[str] | None:
     """`path` (absolute), then its spelling after each symlink on the way is followed, one at a time
-    from the front. Each one names the same file."""
+    from the front. Each one names the same file. None past MAX_LINK_HOPS links."""
     names = [path]
     done, rest, links = "/", path.split("/"), 0
-    while rest and links < MAX_LINK_HOPS:
+    while rest:
         part = rest.pop(0)
         if part in ("", "."):
             continue
@@ -470,12 +477,14 @@ def _link_hops(path: str) -> list[str]:
         if not os.path.islink(head):
             done = head
             continue
-        links += 1
         try:
             target = os.readlink(head)
-        except OSError:  # replaced since islink: look again, within the same bound
-            rest.insert(0, part)
+        except OSError:  # no longer a link: read on as a plain name
+            done = head
             continue
+        links += 1
+        if links > MAX_LINK_HOPS:
+            return None
         if target.startswith("/"):
             done = "/"
         rest = target.split("/") + rest
@@ -736,8 +745,8 @@ class GuardMiddleware(AgentMiddleware):
 
     def _path_problem(self, tool: str, args: dict) -> tuple[str, str] | None:
         """(operation, reason) when a file tool's path argument cannot be read as a path or a list
-        of paths, or a path has more than MAX_PATH_SEGMENTS segments: a path_forbidden rule cannot
-        tell what the call touches, so it fails closed."""
+        of paths, or a path is too long or goes through too many symlinks: a path_forbidden rule
+        cannot tell what the call touches, so it fails closed."""
         info = self._file_tool(tool)
         if info is None:
             return None
@@ -750,6 +759,11 @@ class GuardMiddleware(AgentMiddleware):
             if any(len(p) > MAX_PATH_CHARS for p in paths):
                 return info[2], (
                     f"tool {tool}: path is too long (more than {MAX_PATH_CHARS} characters)"
+                )
+            root = self._ledger.app.repo_root
+            if any(_link_hops(start) is None for p in paths for start in _starts(p, root)[1]):
+                return info[2], (
+                    f"tool {tool}: path goes through too many symlinks (more than {MAX_LINK_HOPS})"
                 )
             return None
         what = "is not a path or list of paths" if info[1] in args else "is missing"

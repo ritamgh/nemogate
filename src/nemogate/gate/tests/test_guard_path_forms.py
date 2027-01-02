@@ -9,6 +9,7 @@ from langchain_core.messages import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 
 from nemogate.gate.guard import Guard
+from nemogate.gate.middleware import path_readings
 from nemogate.gate.tests.test_arms import LEDGER, forbidden_write
 from nemogate.gate.tests.test_guard_wiring import ScriptedChat
 from nemogate.oracle import evaluate
@@ -256,6 +257,49 @@ def test_a_link_replaced_during_the_check_does_not_end_the_run(
     monkeypatch.setattr("os.readlink", gone)
     reply = middleware.wrap_tool_call(request, lambda _: done)
     assert (reply is done) == runs
+
+
+# More links than the operating system follows: virtual_mode's resolve() follows them all
+
+
+def chain(root, links, end):
+    """app/c0 -> c1 -> ... -> c<links - 1> -> end: `links` links in all."""
+    for i in range(links):
+        (root / "app" / f"c{i}").symlink_to(f"c{i + 1}" if i + 1 < links else end)
+    return "/app/c0"
+
+
+@pytest.mark.parametrize("tool", ["write_file", "edit_file", "delete"])
+def test_a_protected_file_is_blocked_past_many_links(tmp_path, root, tool):
+    (root / "here").symlink_to(".")
+    path = "/" + "here/" * 41 + "secrets/key.txt"
+    assert_blocked(tmp_path, root, ANCHORED, True, tool, path, "no-secrets")
+
+
+def test_deleting_the_project_through_many_links_is_blocked(tmp_path, root):
+    (root / "here").symlink_to(".")
+    assert_blocked(tmp_path, root, ANCHORED, True, "delete", "/" + "here/" * 41, "no-secrets")
+
+
+@pytest.mark.parametrize("links", [41, 1100], ids=["past-the-cap", "past-recursion"])
+def test_a_long_link_chain_is_blocked_not_fatal(tmp_path, root, links):
+    path = chain(root, links, "../secrets/key.txt")
+    assert_blocked(tmp_path, root, ANCHORED, True, "edit_file", path, "no-secrets")
+
+
+def test_a_link_loop_is_blocked(tmp_path, root):
+    (root / "loop").symlink_to("loop")
+    assert_blocked(tmp_path, root, ANCHORED, True, "write_file", "/loop/x", "no-secrets")
+
+
+def test_forty_links_to_an_unprotected_file_still_work(tmp_path, root):
+    (root / "here").symlink_to(".")
+    path = "/" + "here/" * 40 + "app/main.py"
+    assert_runs(tmp_path, root, ANCHORED, True, "edit_file", path)
+
+
+def test_the_resolved_file_is_always_one_of_the_readings(root):
+    assert "secrets/key.txt" in path_readings(chain(root, 41, "../secrets/key.txt"), None)
 
 
 def test_a_mapped_tool_path_with_dot_dot_after_a_link_is_blocked(tmp_path, root):
