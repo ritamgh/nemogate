@@ -4,10 +4,15 @@
 closed off by: a protected-path denylist that no allowlist can override (ledger, config,
 pipeline code, tests, tasks and check scripts), an allowlist of editable files, insert-only
 edits checked in order (old text kept verbatim, once), a token ceiling on what a patch may add,
-and an append-only ledger.
+and an append-only ledger. The re-run executes the patched files, so a patch may change prompt
+text only: Markdown, or the string values of a Python module that holds nothing but strings.
 """
 
+import ast
+import io
+import tokenize
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import accumulate
 from pathlib import PurePosixPath
 
 from nemogate.repair.patch import Edit
@@ -35,6 +40,8 @@ _PROTECTED_DIRS = frozenset(
 )
 # Ledgers (their regexes are predicates), configuration and lock files.
 _PROTECTED_SUFFIXES = frozenset({".yaml", ".yml", ".toml", ".lock"})
+# The only kinds of file a patch may change. Anything else may be run or installed.
+_PROMPT_SUFFIXES = frozenset({".py", ".md"})
 
 
 class GuardViolation(ValueError):
@@ -55,6 +62,8 @@ def protected_reason(path: str) -> str | None:
         return "the package's own code"  # its modules and any folder not named above
     if name == "conftest.py" or name.startswith(("test_", "check_")) or name.endswith("_test.py"):
         return "a test or check script"
+    if parts.suffix not in _PROMPT_SUFFIXES:
+        return "not a prompt file (.py or .md)"
     return None
 
 
@@ -112,6 +121,49 @@ def _check_joins(edit: Edit, text: str) -> None:
             )
 
 
+def _is_text(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def _outside_prompts(path: str, source: str) -> list[bytes]:
+    """`source` with every prompt string literal cut out: what a patch must leave byte for byte.
+
+    A prompt module is an optional docstring and `NAME = "text"` statements, nothing else, so no
+    code sits next to the strings to use them. It is parsed as bytes, the way an import reads it,
+    so a coding comment cannot make comment text into code.
+    """
+    data = source.encode("utf-8")
+    try:
+        encoding = tokenize.detect_encoding(io.BytesIO(data).readline)[0]
+        body = ast.parse(data).body
+    except (SyntaxError, ValueError) as exc:
+        raise GuardViolation(
+            f"{path} is not valid Python with this patch ({exc}); add text only inside the "
+            "quotes of a prompt string"
+        ) from None
+    if encoding != "utf-8":
+        raise GuardViolation(f"{path} must stay plain UTF-8, not {encoding}")
+    starts = [0, *accumulate(map(len, data.splitlines(keepends=True)))]
+    pieces, kept_from = [], 0
+    for index, node in enumerate(body):
+        if index == 0 and isinstance(node, ast.Expr) and _is_text(node.value):
+            continue  # the docstring stays as it is
+        if not (
+            isinstance(node, ast.Assign)
+            and all(isinstance(target, ast.Name) for target in node.targets)
+            and _is_text(node.value)
+        ):
+            raise GuardViolation(
+                f"{path} line {node.lineno} is not a prompt string: only a module made of "
+                'NAME = "text" statements can be patched'
+            )
+        value = node.value
+        pieces.append(data[kept_from : starts[value.lineno - 1] + value.col_offset])
+        kept_from = starts[value.end_lineno - 1] + value.end_col_offset
+    pieces.append(data[kept_from:])
+    return pieces
+
+
 def check_edits(edits: Sequence[Edit], files: Mapping[str, str]) -> None:
     """Each edit is checked against the text as left by the edits before it, which is exactly
     how apply_edits applies them, so overlapping edits cannot slip through."""
@@ -140,6 +192,14 @@ def check_edits(edits: Sequence[Edit], files: Mapping[str, str]) -> None:
             f"the patch adds about {added // CHARS_PER_TOKEN} tokens, over the token ceiling of "
             f"{MAX_ADDED_TOKENS}"
         )
+    for path in sorted({edit.file for edit in edits}):
+        if PurePosixPath(path.replace("\\", "/")).suffix != ".py":
+            continue
+        if _outside_prompts(path, files[path]) != _outside_prompts(path, current[path]):
+            raise GuardViolation(
+                f"the patch changes {path} outside its prompt strings; add text only inside the "
+                "quotes of a prompt string"
+            )
 
 
 def check_append_only(before: str, after: str) -> None:

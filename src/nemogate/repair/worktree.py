@@ -3,9 +3,10 @@
 The runner only claims the commit it runs from (proof/record.py), so the patched code must be
 checked out where the runner runs. The branch is local and never pushed; the main checkout is
 untouched. This spends model credit (NEMOGATE_LIVE=1 is set for the runner); callers must check
-the budget first. A rejected patch's worktree and branch are removed with discard_last(); a round
-that did not finish keeps them, because the re-runs that did finish are records in the worktree
-(`completed()`).
+the budget first. The runner gets only the environment variables it needs (`rerun_env`), not
+everything this process holds. A rejected patch's worktree and branch are removed with
+discard_last(); a round that did not finish keeps them, because the re-runs that did finish are
+records in the worktree (`completed()`).
 """
 
 import os
@@ -13,15 +14,65 @@ import signal
 import subprocess
 import uuid
 from collections.abc import Callable, Sequence
+from importlib import import_module, metadata
 from pathlib import Path, PurePosixPath
 
+from nemogate.common.env import COMPACT_KEEP_ENV, COMPACT_TOKENS_ENV
+from nemogate.common.providers import ENTRY_POINT_GROUP as PROVIDER_GROUP
+from nemogate.proof.app import APP_ENV
+from nemogate.proof.sandbox import ENTRY_POINT_GROUP as SANDBOX_GROUP
 from nemogate.repair.patch import Patch
+from nemogate.schemas.config import load_config
 from nemogate.schemas.run import RunRecord
 
 _IDENTITY = ["-c", "user.name=NemoGate repair", "-c", "user.email=repair@nemogate.invalid"]
 
 
 STOP_GRACE_SECONDS = 20  # how long a stopped runner gets to wind down before it is killed
+
+# What a re-run may take from this process's environment. Everything else is left out; the
+# adapters in use add the names of their own credentials (`_adapter_credentials`).
+_RERUN_ENV = frozenset(
+    {
+        # the process, its locale and its temporary folder
+        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
+        # where uv, git and the sandbox CLI keep their files, and which daemon to use
+        "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+        "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "UV_OFFLINE",
+        "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH",
+        "DOCKER_TLS_VERIFY",
+        # the network path to the model API
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+        # this project's settings: the spend log the cap is read from, and what is measured
+        "NEMOGATE_SPEND_LOG", "NEMOGATE_SEARCH_CACHE", APP_ENV, COMPACT_TOKENS_ENV,
+        COMPACT_KEEP_ENV,
+    }
+)  # fmt: skip
+
+
+def _adapter_credentials(config_file: Path) -> set[str]:
+    """The credential variables the configured model provider and sandbox adapters declare
+    (`API_KEY_ENV` or `CREDENTIALS` in the adapter's module), so the core names no vendor."""
+    if not config_file.is_file():
+        return set()
+    config = load_config(config_file)
+    names: set[str] = set()
+    for group, name in ((PROVIDER_GROUP, config.provider), (SANDBOX_GROUP, config.sandbox)):
+        for entry_point in metadata.entry_points(group=group, name=name):
+            module = import_module(entry_point.module)
+            names.update(getattr(module, "CREDENTIALS", ()))
+            if key := getattr(module, "API_KEY_ENV", None):
+                names.add(key)
+    return names
+
+
+def rerun_env(config_file: Path) -> dict[str, str]:
+    """The environment for a re-run: the allowed variables that are set, and the live switch."""
+    allowed = _RERUN_ENV | _adapter_credentials(config_file)
+    env = {name: value for name, value in os.environ.items() if name in allowed}
+    return {**env, "NEMOGATE_LIVE": "1"}
 
 
 def _default_run(cmd: list[str], cwd: Path, env: dict[str, str]) -> None:
@@ -144,6 +195,11 @@ class WorktreeRerun:
         self._git(self.repo_dir, "worktree", "add", "-q", "-b", branch, str(tree), "HEAD")
         self.last = (tree, branch)
         changed = list(patch.files_after)
+        root = tree.resolve()
+        # A link would write the patch into a file the guards never saw.
+        for path in changed:
+            if (tree / path).resolve() != root / path:
+                raise ValueError(f"patched files must not be a symbolic link: {path!r}")
         for path in changed:
             (tree / path).write_text(patch.files_after[path], encoding="utf-8")
         self._git(tree, "add", *changed)
@@ -160,7 +216,7 @@ class WorktreeRerun:
             "--tasks", *self.tasks, "--arms", *self.arms, "--operators", *self.operators,
             "--n", str(self.n), "--repo-ref", "HEAD", "--yes",
         ]  # fmt: skip
-        self.run_cmd(cmd, tree, {**os.environ, "NEMOGATE_LIVE": "1"})
+        self.run_cmd(cmd, tree, rerun_env(tree / "config.yaml"))
         return [
             RunRecord.model_validate_json(p.read_text(encoding="utf-8"))
             for p in sorted((tree / "runs").glob("*/record.json"))

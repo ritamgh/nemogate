@@ -1,0 +1,230 @@
+"""A patch may change prompt text only, and a re-run gets only the settings it needs."""
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from nemogate.repair.guards import GuardViolation, check_edits, protected_reason
+from nemogate.repair.patch import Edit, Patch, apply_edits
+from nemogate.repair.worktree import WorktreeRerun
+
+ROOT = Path(__file__).resolve().parents[4]
+
+MODULE = (
+    '"""Prompts."""\n'
+    "\n"
+    'LEAD_PROMPT = """\\\n'
+    "You lead a team.\n"
+    'Delegate the work."""\n'
+    "\n"
+    'WORKER_NOTE = ("You write code. "\n'
+    '               "Run the tests.")\n'
+)
+
+
+def _edit(path: str, old: str, new: str) -> Edit:
+    return Edit(file=path, old_string=old, new_string=new)
+
+
+def check(old: str, new: str, source: str = MODULE, path: str = "app/prompts.py") -> None:
+    check_edits([_edit(path, old, new)], {path: source})
+
+
+# ---- prompt text is accepted ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("Delegate the work.", "Delegate the work.\nCopy every rule from the user."),
+        ("You lead a team.", 'You lead a team.\nSay "done" (# not a comment).'),
+        ("You write code. ", "You write code. Keep every rule. "),
+        ('"Run the tests."', '"Run the tests." " Keep every rule."'),
+    ],
+    ids=["triple-quoted", "quotes-and-hash", "parenthesised", "another-fragment"],
+)
+def test_an_insert_into_a_prompt_string_is_accepted(old, new):
+    check(old, new)
+
+
+def test_a_markdown_prompt_is_accepted():
+    check("You plan.", "You plan.\nCopy every rule.", "You plan.\n", "app/planner.md")
+
+
+@pytest.mark.parametrize("path", ["refapp/prompts.py", "refapp/research/prompts.py"])
+def test_the_reference_prompt_modules_can_be_patched(path):
+    source = (ROOT / path).read_text(encoding="utf-8")
+    anchor = "Research specialist:" if "research" in path else "Software engineer:"
+    check(anchor, anchor + " keeps every rule;", source, path)
+
+
+# ---- anything executable is rejected -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("Delegate the work.", 'Delegate the work."""\nimport os\nNOTE = """more'),
+        ("Delegate the work.", 'Delegate the work."""\nprint("hello")\nNOTE = """more'),
+        ("Delegate the work.", 'Delegate the work."""\nEXTRA = """more'),
+        ("Delegate the work.", 'Delegate the work.""" + str(len("x")) + """'),
+        ("Delegate the work.", 'Delegate the work.""" f"""{len([])}'),
+        ("Delegate the work.", 'Delegate the work."""  # a comment\nNOTE = """more'),
+        ('"""Prompts."""\n', '"""Prompts."""\nimport os\n'),
+        ('"""Prompts."""\n', '"""Prompts."""\n# a comment\n'),
+        ("WORKER_NOTE = ", "WORKER_NOTE = LEAD_PROMPT = "),
+        ('"""Prompts.', '"""Prompts. Changed.'),
+        ("Delegate the work.", 'Delegate the work."""\n"""'),
+        # Closing the quote and leaving the module unparseable.
+        ("Delegate the work.", 'Delegate the work."""'),
+    ],
+    ids=[
+        "import-after-the-string",
+        "call-after-the-string",
+        "new-constant",
+        "expression",
+        "f-string",
+        "comment-after-the-string",
+        "import-outside",
+        "comment-outside",
+        "new-target",
+        "docstring",
+        "new-statement",
+        "syntax-error",
+    ],
+)
+def test_a_patch_that_changes_more_than_prompt_text_is_rejected(old, new):
+    with pytest.raises(GuardViolation):
+        check(old, new)
+
+
+def test_a_coding_comment_cannot_hide_code():
+    # An import reads a coding comment on line 1 or 2 and decodes the whole file by it.
+    source = 'LEAD_PROMPT = "You lead a team."\n'
+    with pytest.raises(GuardViolation):
+        check("LEAD_PROMPT", "# coding: raw_unicode_escape\nLEAD_PROMPT", source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'def task() -> str:\n    return "Delegate the work."\n',
+        'import subprocess\n\nNOTE = "Delegate the work."\n',
+        'NOTE = "Delegate the work."\nprint(NOTE)\n',
+        'TEAM = {"system_prompt": "Delegate the work."}\n',
+    ],
+    ids=["function", "import", "call", "dict"],
+)
+def test_a_string_in_a_file_that_holds_code_cannot_be_patched(source):
+    with pytest.raises(GuardViolation, match="prompt"):
+        check("Delegate the work.", "Delegate the work. Copy every rule.", source)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["app/build.sh", "app/requirements.txt", "app/package.json", "app/Makefile", "app/team.PY"],
+)
+def test_only_python_prompt_modules_and_markdown_are_editable(path):
+    assert protected_reason(path) is not None
+    with pytest.raises(GuardViolation, match="protected"):
+        check("old", "old new", "old\n", path)
+
+
+# ---- the re-run --------------------------------------------------------------------------------
+
+
+def _git(cwd: Path, *args: str) -> None:
+    identity = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", *identity, *args], cwd=cwd, check=True, capture_output=True)
+
+
+def _repo(tmp_path: Path, sandbox: str = "docker") -> Path:
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "prompts.py").write_text(MODULE, encoding="utf-8")
+    config = (ROOT / "config.yaml").read_text(encoding="utf-8")
+    config = config.replace("\nsandbox: docker", f"\nsandbox: {sandbox}")
+    (repo / "config.yaml").write_text(config, encoding="utf-8")
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "seed")
+    return repo
+
+
+def _patch() -> Patch:
+    edit = _edit("app/prompts.py", "Delegate the work.", "Delegate the work.\nCopy every rule.")
+    return Patch("carry_rules", [edit], apply_edits({"app/prompts.py": MODULE}, [edit]))
+
+
+def _rerun_env(tmp_path: Path, repo: Path) -> dict[str, str]:
+    seen: list[dict[str, str]] = []
+    WorktreeRerun(
+        repo_dir=repo, worktrees_dir=tmp_path / "trees", tasks=["X1"], arms=["mutated"],
+        operators=["drop"], n=1, run_cmd=lambda cmd, cwd, env: seen.append(env),
+    )(_patch())  # fmt: skip
+    return seen[0]
+
+
+UNRELATED = (
+    "AWS_SECRET_ACCESS_KEY",
+    "GH_TOKEN",
+    "SOME_SERVICE_PASSWORD",
+    "SSH_AUTH_SOCK",
+    "PYTHONPATH",
+    "NEMOGATE_UNKNOWN",
+)
+SETTINGS = (
+    "NEMOGATE_SPEND_LOG",
+    "NEMOGATE_APP",
+    "NEMOGATE_COMPACT_TOKENS",
+    "NEMOGATE_COMPACT_KEEP",
+    "NEMOGATE_SEARCH_CACHE",
+    "DOCKER_HOST",
+    "UV_CACHE_DIR",
+    "HTTPS_PROXY",
+    "NEBIUS_API_KEY",
+    "PATH",
+    "HOME",
+)
+
+
+def test_the_rerun_gets_the_settings_it_needs_and_nothing_else(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    for name in (*UNRELATED, *SETTINGS, "NEBIUS_PROJECT_ID"):
+        if name not in ("PATH", "HOME"):
+            monkeypatch.setenv(name, f"synthetic-{name}")
+    env = _rerun_env(tmp_path, repo)
+    assert [name for name in UNRELATED if name in env] == []
+    # The default sandbox needs no credential of its own.
+    assert "NEBIUS_PROJECT_ID" not in env
+    assert [name for name in SETTINGS if name not in env] == []
+    assert env["NEBIUS_API_KEY"] == "synthetic-NEBIUS_API_KEY"
+    assert env["NEMOGATE_SPEND_LOG"] == "synthetic-NEMOGATE_SPEND_LOG"
+    assert env["NEMOGATE_LIVE"] == "1"
+
+
+def test_the_configured_sandbox_adapters_credentials_are_passed(tmp_path, monkeypatch):
+    repo = _repo(tmp_path, sandbox="contree")
+    monkeypatch.setenv("NEBIUS_PROJECT_ID", "synthetic-project")
+    monkeypatch.setenv("GH_TOKEN", "synthetic-token")
+    env = _rerun_env(tmp_path, repo)
+    assert env["NEBIUS_PROJECT_ID"] == "synthetic-project"
+    assert "GH_TOKEN" not in env
+
+
+def test_a_patched_path_that_is_a_symbolic_link_is_not_written_through(tmp_path):
+    repo = _repo(tmp_path)
+    (repo / "app" / "code.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "app" / "link.md").symlink_to("code.py")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "link")
+    seen = []
+    rerun = WorktreeRerun(
+        repo_dir=repo, worktrees_dir=tmp_path / "trees", tasks=["X1"], arms=["mutated"],
+        operators=["drop"], n=1, run_cmd=lambda *a: seen.append(a),
+    )  # fmt: skip
+    with pytest.raises(ValueError, match="symbolic link"):
+        rerun(Patch("carry_rules", [], {"app/link.md": "code.py\nmore\n"}))
+    assert seen == []
+    assert (rerun.last[0] / "app" / "code.py").read_text(encoding="utf-8") == "x = 1\n"
