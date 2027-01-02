@@ -10,6 +10,7 @@ from nemogate.common.llm import get_model
 from nemogate.repair.evidence import Evidence
 from nemogate.repair.guards import (
     GuardViolation,
+    _one_run_added,
     check_edits,
     check_prompt_modules,
     protected_reason,
@@ -210,6 +211,50 @@ def test_an_insert_that_only_adds_text_is_accepted(old, new):
 
 def test_text_added_on_both_sides_of_the_anchor_is_accepted():
     check("You lead a team.", "Read this first.\nYou lead a team.\nThen plan.")
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("Delegate the work.", "Copy every rule.\\\nDelegate the work."),
+        ("Delegate the work.", "Delegate the work.\\\nCopy every rule."),
+        ("You lead a team.", "You lead a team.\nCopy every rule\\"),
+        ("You lead a team.", "You lead a team.\nCopy every rule\\\r"),
+        ("a team.", "a team.\\"),
+        ("team", "t\\team"),
+    ],
+    ids=["own-break", "break-before", "next-break", "next-break-cr", "blank-line", "letter"],
+)
+def test_an_added_backslash_cannot_take_in_what_comes_after_it(old, new):
+    with pytest.raises(GuardViolation, match="backslash"):
+        check(old, new)
+
+
+@pytest.mark.parametrize(
+    "new",
+    ["2\\12 retries", "2\\x0" + "2 retries", "2\\u003" + "2 retries", "2\\U0000003" + "2 retries"],
+    ids=["octal", "hex", "short-unicode", "long-unicode"],
+)
+def test_an_added_escape_cannot_be_finished_by_the_text_after_it(new):
+    with pytest.raises(GuardViolation, match="unfinished"):
+        check("2 retries", new, source='NOTE = "Keep 2 retries."\n')
+
+
+def test_an_added_line_continued_after_a_space_is_accepted():
+    check("Delegate the work.", "Copy every rule. \\\nDelegate the work.")
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "added_only"),
+    [
+        ("ab", "aXXb", True),
+        ("a\n\nb", "a\nb", False),  # a line break went, although both ends still match
+        ("never", "\never", False),
+    ],
+    ids=["added", "removed", "replaced"],
+)
+def test_only_one_run_of_added_text_counts_as_an_insert(old, new, added_only):
+    assert _one_run_added(old, new) is added_only
 
 
 def _answer(name: str, args: dict) -> AIMessage:

@@ -11,6 +11,7 @@ Python the text already there must still decode to the same characters.
 
 import ast
 import io
+import re
 import tokenize
 from collections.abc import Iterable, Mapping, Sequence
 from itertools import accumulate
@@ -84,17 +85,34 @@ def _wordlike(char: str) -> bool:
     return char.isalnum() or char in _SENTENCE_END
 
 
+# A run ending in a backslash, or in an escape the next characters could finish (\1 before a 2).
+_UNFINISHED_ESCAPE = re.compile(
+    r"(?<!\\)(?:\\\\)*\\(?:[0-7]{0,2}|\r|x[0-9a-fA-F]?|u[0-9a-fA-F]{0,3}"
+    r"|U[0-9a-fA-F]{0,7}|N(?:\{[^}]*)?)\Z"
+)
+# Backslash-newlines at the start or end of a run. They are no line break at all.
+_LEADING_BREAKS = re.compile(r"\A(?:\\\n)+")
+_TRAILING_BREAKS = re.compile(r"(?<!\\)((?:\\\\)*)(?:\\\n)+\Z")
+
+
 def _join_problem(left: str, inserted: str, right: str) -> str | None:
     """Why `inserted`, placed between the characters `left` and `right` ("" at a file edge),
     would run into the text around it, or None.
 
     A backslash right before it is a string-literal line continuation or escape: it swallows even
     a leading newline, so the insert would be joined onto the line before ("the user.Copy ...").
-    Otherwise a word must not touch a word or a sentence end without a space or newline between;
-    quotes, brackets and other delimiters may touch it (inserting before a closing quote is fine).
+    A backslash or unfinished escape ending it takes in what comes after the same way. Otherwise a
+    word must not touch a word or a sentence end without a space or newline between; quotes,
+    brackets and other delimiters may touch it (inserting before a closing quote is fine).
     """
     if left == "\\":
         return "it comes right after a backslash, which would join it onto the line before"
+    if _UNFINISHED_ESCAPE.search(inserted):
+        return "it ends in an unfinished backslash escape, which would take in the text after it"
+    inserted = inserted.replace("\r\n", "\n").replace("\r", "\n")
+    inserted = _TRAILING_BREAKS.sub(r"\1", _LEADING_BREAKS.sub("", inserted))
+    if not inserted:
+        return None
     if _wordlike(left) and inserted[0].isalnum():
         return f"it starts right after {left!r} with no space or newline between"
     if _wordlike(inserted[-1]) and right.isalnum():
@@ -214,7 +232,10 @@ def _check_insertion(path: str, before: str, after: str) -> None:
     # the same bytes outside the strings means the same number of strings
     for (old, old_prefixes), (new, new_prefixes) in zip(old_prompts, new_prompts, strict=True):
         if old_prefixes != new_prefixes and any(old_prefixes + new_prefixes):
-            raise GuardViolation(f"the patch changes a string prefix in {path}; add plain text")
+            raise GuardViolation(
+                f"the patch changes a string prefix in {path}, or adds a quoted piece beside a "
+                "prefixed string; add the text inside the quotes already there"
+            )
         if not _one_run_added(old, new):
             raise GuardViolation(
                 f"the patch changes how text already in {path} is read; do not add a backslash "
