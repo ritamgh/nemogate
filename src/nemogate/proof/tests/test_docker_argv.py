@@ -760,6 +760,33 @@ def test_the_agent_backend_runs_commands_in_the_session_at_its_cwd(fake):
     assert run[-7:] == ["timeout", "-s", "KILL", "11", "sh", "-c", "pytest"]
 
 
+def test_the_agent_backend_says_when_the_output_was_cut(fake, monkeypatch):
+    # Breaks if the backend drops the result's `truncated` flag: the agent would read cut output
+    # as the whole of it.
+    monkeypatch.setattr(docker_module, "MAX_OUTPUT", 5)
+    fake.when(lambda a: a[0] == "exec" and "timeout" in a, Reply(0, "abcdefghij"))
+
+    async def body(box, base):
+        backend = (await box.session(base)).agent_backend(cwd="/repo")
+        return await backend.aexecute("noisy")
+
+    reply = go(body)
+    assert (reply.output, reply.exit_code, reply.truncated) == ("abcde", 0, True)
+
+
+def test_the_agent_backend_without_a_cwd_leaves_w_out(fake):
+    # Breaks if no cwd still puts `-w` in the argv (`-w None`, or a made-up default): commands
+    # must start in the image's own directory.
+    async def body(box, base):
+        backend = (await box.session(base)).agent_backend(cwd=None)
+        await backend.aexecute("pwd")
+
+    go(body)
+    run = fake.named("exec")[0]
+    assert "-w" not in run
+    assert run[-1] == "pwd"
+
+
 def tar_of(name: str, content: bytes = b"", *, kind: bytes = tarfile.REGTYPE) -> bytes:
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as tar:
