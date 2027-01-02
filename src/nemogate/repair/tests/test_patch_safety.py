@@ -11,6 +11,7 @@ from nemogate.repair.evidence import Evidence
 from nemogate.repair.guards import (
     GuardViolation,
     _added_run,
+    _check_insertion,
     check_edits,
     check_prompt_modules,
     protected_reason,
@@ -276,6 +277,40 @@ def test_added_words_cannot_run_into_a_word_the_source_keeps_apart(source, old, 
 def test_added_words_before_a_continued_line_are_accepted_with_a_space():
     source = 'NOTE = """Follow the user. \\\nReport back."""\n'
     check("Follow the user. ", "Follow the user. Copy every rule. ", source=source)
+
+
+@pytest.mark.parametrize(
+    ("source", "old"),
+    [
+        ('A = (\n    "abc. "  # about\n    "def."\n)\n', '    "abc. "  # about'),
+        ('A = (\n    "abc. "\n    # about\n    "def."\n)\n', "    # about"),
+    ],
+    ids=["after-a-trailing-comment", "after-a-comment-line"],
+)
+def test_a_quoted_piece_added_below_a_comment_is_accepted(source, old):
+    check(old, old + '\n    "Keep rules. "', source=source)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [("Then act.", "Keep rules.\\\nThen act."), ("You plan.", "You plan.\nKeep rules.\\")],
+    ids=["before-a-line", "at-a-line-end"],
+)
+def test_a_markdown_line_break_made_with_a_backslash_is_accepted(old, new):
+    check(old, new, source="You plan.\nThen act.\n", path="app/planner.md")
+
+
+def test_an_insert_whose_place_in_the_text_cannot_be_found_is_rejected():
+    # Splits a closing triple quote, so that a new piece glues "b" to "a" unseen by the source.
+    with pytest.raises(GuardViolation, match="already"):
+        check('Keep a""', 'Keep a""" "b""', source='NOTE = """Keep a"""\n')
+
+
+def test_an_insert_inside_an_existing_escape_is_rejected():
+    # The value only gains a line break, but the "2" already there is read by a new backslash.
+    source = 'NOTE = "a\\12b"\n'
+    with pytest.raises(GuardViolation, match="already"):
+        _check_insertion("p.py", source, source.index("2b"), "2\\1")
 
 
 def test_quotes_that_would_swallow_text_of_a_prompt_are_rejected():

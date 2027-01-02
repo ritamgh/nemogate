@@ -95,24 +95,28 @@ _LEADING_BREAKS = re.compile(r"\A(?:\\\n)+")
 _TRAILING_BREAKS = re.compile(r"(?<!\\)((?:\\\\)*)(?:\\\n)+\Z")
 
 
-def _join_problem(left: str, inserted: str, right: str) -> str | None:
+def _join_problem(left: str, inserted: str, right: str, python: bool) -> str | None:
     """Why `inserted`, placed between the characters `left` and `right` ("" at a file edge),
     would run into the text around it, or None.
 
     A backslash right before it is a string-literal line continuation or escape: it swallows even
     a leading newline, so the insert would be joined onto the line before ("the user.Copy ...").
-    A backslash or unfinished escape ending it takes in what comes after the same way. Otherwise a
+    In Python, a backslash or unfinished escape ending it takes in what comes after the same way,
+    and a backslash-newline at either end is no break. Markdown is not decoded. Otherwise a
     word must not touch a word or a sentence end without a space or newline between; quotes,
     brackets and other delimiters may touch it (inserting before a closing quote is fine).
     """
     if left == "\\":
         return "it comes right after a backslash, which would join it onto the line before"
-    if _UNFINISHED_ESCAPE.search(inserted):
-        return "it ends in an unfinished backslash escape, which would take in the text after it"
-    inserted = inserted.replace("\r\n", "\n").replace("\r", "\n")
-    inserted = _TRAILING_BREAKS.sub(r"\1", _LEADING_BREAKS.sub("", inserted))
-    if not inserted:
-        return None
+    if python:
+        if _UNFINISHED_ESCAPE.search(inserted):
+            return (
+                "it ends in an unfinished backslash escape, which would take in the text after it"
+            )
+        inserted = inserted.replace("\r\n", "\n").replace("\r", "\n")
+        inserted = _TRAILING_BREAKS.sub(r"\1", _LEADING_BREAKS.sub("", inserted))
+        if not inserted:
+            return None
     return _word_join(left, inserted, right)
 
 
@@ -127,6 +131,7 @@ def _word_join(left: str, inserted: str, right: str) -> str | None:
 def _check_joins(edit: Edit, text: str) -> None:
     """The text an insert-only edit adds must read as separate words in the patched file: the
     first live repair round glued its line on ("...for the user.Copy every rule...")."""
+    python = PurePosixPath(edit.file.replace("\\", "/")).suffix == ".py"
     at = text.index(edit.old_string)
     cut = edit.new_string.index(edit.old_string)
     before, after = edit.new_string[:cut], edit.new_string[cut + len(edit.old_string) :]
@@ -136,7 +141,7 @@ def _check_joins(edit: Edit, text: str) -> None:
         (edit.old_string[-1:], after, text[end : end + 1]),
     )
     for left, inserted, right in joins:
-        problem = inserted and _join_problem(left, inserted, right)
+        problem = inserted and _join_problem(left, inserted, right, python)
         if problem:
             raise GuardViolation(
                 f"the text added in {edit.file} would run into its neighbour: {problem}. Start "
@@ -221,8 +226,9 @@ _MARK = "\ue000"
 
 def _marked_values(path: str, source: str, at: int) -> list[str] | None:
     """The prompt values of `source` with a mark added where source position `at` is read, or
-    None if that position is neither inside a string's quotes nor between two quoted pieces."""
-    for mark in (_MARK, f' "{_MARK}" '):
+    None if that position is neither inside a string's quotes nor between two quoted pieces (the
+    last mark starts a new line, to get out of a comment)."""
+    for mark in (_MARK, f' "{_MARK}" ', f'\n"{_MARK}" '):
         try:
             prompts = _read_module(path, source[:at] + mark + source[at:])[1]
         except GuardViolation:
