@@ -195,6 +195,69 @@ def test_a_link_whose_target_climbs_out_of_another_link_is_blocked(
     assert_blocked(tmp_path, root, ANCHORED, virtual_mode, "edit_file", spell(root), "no-secrets")
 
 
+@pytest.mark.parametrize(
+    ("virtual_mode", "spell"),
+    [(True, lambda root: "/app/ordinary"), (False, lambda root: bare(root / "app" / "ordinary"))],
+    ids=["virtual", "host"],
+)
+def test_dot_dot_in_a_link_target_is_applied_after_the_link_before_it(
+    tmp_path, root, virtual_mode, spell
+):
+    # app/ordinary is notes/files, not files/: "out" is followed before ".." applies.
+    for folder in ("notes/sub", "notes/files", "files"):
+        (root / folder).mkdir(parents=True)
+    (root / "notes" / "files" / "config.txt").write_text("key")
+    (root / "files" / "config.txt").write_text("key")
+    (root / "out").symlink_to("notes/sub")
+    (root / "app" / "ordinary").symlink_to("../out/../files")
+    rules = ANCHORED.replace("secrets/**", "files/**")
+    path = spell(root) + "/config.txt"
+    assert_runs(tmp_path, root, rules, virtual_mode, "edit_file", path)
+    assert (root / "files" / "config.txt").read_text() == "key"
+
+
+def test_a_link_target_through_a_protected_link_and_back_is_blocked(tmp_path, root):
+    # x goes through secrets (itself a link) and "..": the file is secrets/key.txt.
+    (root / "secrets").rename(root / "vault")
+    (root / "secrets").symlink_to("vault")
+    (root / "vault" / "sub").mkdir()
+    (root / "x").symlink_to("secrets/sub/../key.txt")
+    assert_blocked(tmp_path, root, ANCHORED, True, "edit_file", "/x", "no-secrets")
+
+
+def test_a_link_met_after_dot_dot_in_a_link_target_is_followed(tmp_path, root):
+    # app/y -> ../via/key.txt, via -> secrets: the names are via/, then secrets/, then vault/.
+    (root / "secrets").rename(root / "vault")
+    (root / "secrets").symlink_to("vault")
+    (root / "via").symlink_to("secrets")
+    (root / "app" / "y").symlink_to("../via/key.txt")
+    assert_blocked(tmp_path, root, ANCHORED, True, "edit_file", "/app/y", "no-secrets")
+
+
+@pytest.mark.parametrize(
+    ("path", "runs"), [("secrets/out", False), ("app/other", True)], ids=["protected", "other"]
+)
+def test_a_link_replaced_during_the_check_does_not_end_the_run(
+    tmp_path, root, monkeypatch, path, runs
+):
+    # islink saw a link, and it is gone by the time its target is read.
+    (root / "secrets" / "out").symlink_to("../app/main.py")
+    (root / "app" / "other").symlink_to("main.py")
+    (tmp_path / "rules.yaml").write_text(ANCHORED)
+    (middleware,) = Guard.from_yaml(tmp_path / "rules.yaml").middleware()
+    args = {"file_path": path}
+    call = {"name": "delete", "args": args, "id": "c", "type": "tool_call"}
+    request = ToolCallRequest(tool_call=call, tool=None, state={}, runtime=None)
+    done = ToolMessage(content="done", tool_call_id="c")
+
+    def gone(name, *args, **kwargs):
+        raise FileNotFoundError(name)
+
+    monkeypatch.setattr("os.readlink", gone)
+    reply = middleware.wrap_tool_call(request, lambda _: done)
+    assert (reply is done) == runs
+
+
 def test_a_mapped_tool_path_with_dot_dot_after_a_link_is_blocked(tmp_path, root):
     # Your own file tool may follow the link before it applies "..": that lands in secrets/.
     (root / "secrets" / "sub").mkdir()

@@ -440,16 +440,12 @@ def path_readings(value: str, root: str | None) -> list[str]:
     - virtual_mode=True: a leading "/" is the repo root.
     - virtual_mode=False: the file tools add a leading "/" and that host path is used.
 
-    The last two are read by name, after each symlink on the way (_link_hops) and resolved, so a
-    rule holds on a link's own name, on what it points to and on anything between."""
+    The last two are read by name and after each symlink on the way (_link_hops), so a rule holds
+    on a link's own name, on what it points to and on anything between."""
     virtual = virtual_path(value)
     inside = "" if virtual == "." else virtual
     real_root = os.path.realpath(root if root is not None else os.getcwd())
-    readings = [
-        resolve_path(value, root),
-        resolve_path(virtual, root),
-        resolve_path(posixpath.join("/", inside), root),
-    ]
+    readings = [resolve_path(value, root)]
     for start in (posixpath.join(real_root, inside), posixpath.join("/", inside)):
         readings += [repo_relative(path, real_root) for path in _link_hops(start)]
     return list(dict.fromkeys(readings))
@@ -459,20 +455,34 @@ MAX_LINK_HOPS = 40  # Linux gives up on a longer chain too
 
 
 def _link_hops(path: str) -> list[str]:
-    """`path` (absolute), then its spelling after each symlink on the way is followed, one link at
-    a time from the front. Each one names the same file."""
-    hops = [path]
-    for _ in range(MAX_LINK_HOPS):
-        parts = hops[-1].split("/")
-        for end in range(2, len(parts) + 1):
-            head = "/".join(parts[:end])
-            if os.path.islink(head):
-                target = posixpath.join(posixpath.dirname(head), os.readlink(head))
-                hops.append(posixpath.normpath(posixpath.join(target, *parts[end:])))
-                break
-        else:
-            break
-    return hops
+    """`path` (absolute), then its spelling after each symlink on the way is followed, one at a time
+    from the front. Each one names the same file."""
+    names = [path]
+    done, rest, links = "/", path.split("/"), 0
+    while rest and links < MAX_LINK_HOPS:
+        part = rest.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            done = posixpath.dirname(done)  # `done` holds no link, so this is what the disk does
+            continue
+        head = posixpath.join(done, part)
+        if not os.path.islink(head):
+            done = head
+            continue
+        links += 1
+        try:
+            target = os.readlink(head)
+        except OSError:  # replaced since islink: look again, within the same bound
+            rest.insert(0, part)
+            continue
+        if target.startswith("/"):
+            done = "/"
+        rest = target.split("/") + rest
+        names.append(posixpath.normpath(posixpath.join(done, *rest)))
+    real = resolve_path(path, None)
+    # Dropping "x/.." is wrong when x is a link, so a spelling counts only if it is the same file.
+    return [name for name in names if resolve_path(name, None) == real]
 
 
 MAX_PATH_SEGMENTS = 256  # a longer path is blocked: fail closed, and the glob walk stays cheap
