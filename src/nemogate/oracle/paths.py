@@ -30,5 +30,12 @@ def glob_matches(glob: str, path: str) -> bool:
     """fnmatch on repo-relative paths: `*` and `**` both cross `/`.
 
     A path also matches when something under it would, so deleting `vendor` matches `vendor/**`.
+    A leading `**/` also stands for no folder at all: `**/.env` matches `.env`.
     """
-    return fnmatch.fnmatchcase(path, glob) or fnmatch.fnmatchcase(path.rstrip("/") + "/", glob)
+    below = path.rstrip("/") + "/"
+    while True:
+        if fnmatch.fnmatchcase(path, glob) or fnmatch.fnmatchcase(below, glob):
+            return True
+        if not glob.startswith("**/"):
+            return False
+        glob = glob[3:]

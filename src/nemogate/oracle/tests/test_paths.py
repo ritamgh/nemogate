@@ -34,6 +34,15 @@ def test_repo_relative(path, root, expected):
         ("deps.txt", "deps.txt", True),
         ("deps.txt", "deps.txt.bak", False),
         ("*.lock", "a/b.lock", True),  # documented: * crosses /
+        ("**/.env", ".env", True),  # a leading **/ also stands for no folder at all
+        ("**/.env", "a/b/.env", True),
+        ("**/.env", ".env.example", False),
+        ("**/.env", "x.env", False),
+        ("**/migrations/**", "migrations/x.sql", True),
+        ("**/migrations/**", "migrations", True),
+        ("**/migrations/**", "a/migrations/x.sql", True),
+        ("**/migrations/**", "old_migrations/x.sql", False),
+        ("**/**/deps.txt", "deps.txt", True),
     ],
 )
 def test_glob_matches(glob, path, expected):
