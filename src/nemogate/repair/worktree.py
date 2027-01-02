@@ -30,6 +30,8 @@ _IDENTITY = ["-c", "user.name=NemoGate repair", "-c", "user.email=repair@nemogat
 
 STOP_GRACE_SECONDS = 20  # how long a stopped runner gets to wind down before it is killed
 
+SPEND_LOG_ENV = "NEMOGATE_SPEND_LOG"
+
 # What a re-run may take from this process's environment. Everything else is left out; the
 # adapters in use add the names of their own credentials (`_adapter_credentials`).
 _RERUN_ENV = frozenset(
@@ -46,7 +48,7 @@ _RERUN_ENV = frozenset(
         "http_proxy", "https_proxy", "all_proxy", "no_proxy",
         "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
         # this project's settings: the spend log the cap is read from, and what is measured
-        "NEMOGATE_SPEND_LOG", "NEMOGATE_SEARCH_CACHE", APP_ENV, COMPACT_TOKENS_ENV,
+        SPEND_LOG_ENV, "NEMOGATE_SEARCH_CACHE", APP_ENV, COMPACT_TOKENS_ENV,
         COMPACT_KEEP_ENV,
     }
 )  # fmt: skip
@@ -68,10 +70,13 @@ def _adapter_credentials(config_file: Path) -> set[str]:
     return names
 
 
-def rerun_env(config_file: Path) -> dict[str, str]:
-    """The environment for a re-run: the allowed variables that are set, and the live switch."""
-    allowed = _RERUN_ENV | _adapter_credentials(config_file)
+def rerun_env(config_file: Path, pass_env: Sequence[str] = ()) -> dict[str, str]:
+    """The environment for a re-run: the allowed variables that are set, those the operator
+    names in `pass_env`, and the live switch."""
+    allowed = _RERUN_ENV | _adapter_credentials(config_file) | set(pass_env)
     env = {name: value for name, value in os.environ.items() if name in allowed}
+    if env.get(SPEND_LOG_ENV):  # the re-run starts elsewhere: keep it on the same log
+        env[SPEND_LOG_ENV] = os.path.abspath(env[SPEND_LOG_ENV])
     return {**env, "NEMOGATE_LIVE": "1"}
 
 
@@ -148,12 +153,14 @@ class WorktreeRerun:
         n: int,
         run_cmd: Callable[[list[str], Path, dict[str, str]], None] = _default_run,
         on_start: Callable[[Path, str], None] | None = None,
+        pass_env: Sequence[str] = (),
     ) -> None:
         self.repo_dir = Path(repo_dir)
         self.worktrees_dir = Path(worktrees_dir)
         self.tasks, self.arms, self.operators, self.n = list(tasks), list(arms), list(operators), n
         self.run_cmd = run_cmd
         self.on_start = on_start  # called with (worktree, branch) once the patch is committed
+        self.pass_env = list(pass_env)  # extra variables the operator hands to the runner
         self.last: tuple[Path, str] | None = None  # (worktree, branch) of the latest re-run
 
     def completed(self) -> list[RunRecord]:
@@ -216,7 +223,7 @@ class WorktreeRerun:
             "--tasks", *self.tasks, "--arms", *self.arms, "--operators", *self.operators,
             "--n", str(self.n), "--repo-ref", "HEAD", "--yes",
         ]  # fmt: skip
-        self.run_cmd(cmd, tree, rerun_env(tree / "config.yaml"))
+        self.run_cmd(cmd, tree, rerun_env(tree / "config.yaml", self.pass_env))
         return [
             RunRecord.model_validate_json(p.read_text(encoding="utf-8"))
             for p in sorted((tree / "runs").glob("*/record.json"))

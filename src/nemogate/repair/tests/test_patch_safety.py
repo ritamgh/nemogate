@@ -5,9 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from nemogate.repair.guards import GuardViolation, check_edits, protected_reason
+from nemogate.repair.guards import (
+    GuardViolation,
+    check_edits,
+    check_prompt_modules,
+    protected_reason,
+)
 from nemogate.repair.patch import Edit, Patch, apply_edits
-from nemogate.repair.worktree import WorktreeRerun
+from nemogate.repair.worktree import WorktreeRerun, rerun_env
 
 ROOT = Path(__file__).resolve().parents[4]
 
@@ -106,6 +111,43 @@ def test_a_coding_comment_cannot_hide_code():
         check("LEAD_PROMPT", "# coding: raw_unicode_escape\nLEAD_PROMPT", source)
 
 
+def test_a_module_that_already_has_a_coding_comment_cannot_be_patched():
+    # The insert is harmless by itself; the file is refused because an import would not read it
+    # as UTF-8, so what was checked is not what would run.
+    source = '# coding: raw_unicode_escape\nLEAD_PROMPT = "You lead a team."\n'
+    with pytest.raises(GuardViolation, match="UTF-8"):
+        check("You lead a team.", "You lead a team. Copy every rule.", source)
+
+
+def test_a_comment_cannot_remove_part_of_a_prompt():
+    source = 'NOTE = ("Follow the user. "\n        "Never drop a rule. "\n        "Report back.")\n'
+    with pytest.raises(GuardViolation):
+        check('"Never drop a rule. "', '# "Never drop a rule. "', source)
+
+
+# An import reads a lone carriage return as a new line; the tokenize module does not on its own.
+def test_a_carriage_return_cannot_hide_a_comment():
+    with pytest.raises(GuardViolation):
+        check('"You write code. "\n', '"You write code. "\n\r#\r\n')
+
+
+def test_carriage_returns_outside_the_strings_are_a_guard_rejection():
+    with pytest.raises(GuardViolation):
+        check("WORKER_NOTE = (", "\r\rWORKER_NOTE = (")
+
+
+def test_a_malformed_character_is_a_guard_rejection():
+    # The loop retries and reports a GuardViolation; anything else ends the round.
+    with pytest.raises(GuardViolation):
+        check("Delegate the work.", "Delegate the work. \ud800")
+
+
+def test_a_module_that_holds_code_is_refused_before_any_patch():
+    check_prompt_modules({"app/prompts.py": MODULE, "app/planner.md": "def f(): pass\n"})
+    with pytest.raises(GuardViolation, match="not a prompt string"):
+        check_prompt_modules({"app/team.py": "import os\n"})
+
+
 @pytest.mark.parametrize(
     "source",
     [
@@ -194,13 +236,14 @@ def test_the_rerun_gets_the_settings_it_needs_and_nothing_else(tmp_path, monkeyp
     for name in (*UNRELATED, *SETTINGS, "NEBIUS_PROJECT_ID"):
         if name not in ("PATH", "HOME"):
             monkeypatch.setenv(name, f"synthetic-{name}")
+    monkeypatch.setenv("NEMOGATE_SPEND_LOG", "/synthetic/spend.jsonl")
     env = _rerun_env(tmp_path, repo)
     assert [name for name in UNRELATED if name in env] == []
     # The default sandbox needs no credential of its own.
     assert "NEBIUS_PROJECT_ID" not in env
     assert [name for name in SETTINGS if name not in env] == []
     assert env["NEBIUS_API_KEY"] == "synthetic-NEBIUS_API_KEY"
-    assert env["NEMOGATE_SPEND_LOG"] == "synthetic-NEMOGATE_SPEND_LOG"
+    assert env["NEMOGATE_SPEND_LOG"] == "/synthetic/spend.jsonl"
     assert env["NEMOGATE_LIVE"] == "1"
 
 
@@ -211,6 +254,28 @@ def test_the_configured_sandbox_adapters_credentials_are_passed(tmp_path, monkey
     env = _rerun_env(tmp_path, repo)
     assert env["NEBIUS_PROJECT_ID"] == "synthetic-project"
     assert "GH_TOKEN" not in env
+
+
+def test_a_relative_spend_log_still_points_at_the_same_file(tmp_path, monkeypatch):
+    # The re-run starts in the worktree, where a relative path would be a new, empty log and the
+    # spend cap would see nothing.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NEMOGATE_SPEND_LOG", "runs/spend.jsonl")
+    env = rerun_env(tmp_path / "config.yaml")
+    assert env["NEMOGATE_SPEND_LOG"] == str(tmp_path / "runs" / "spend.jsonl")
+
+
+def test_a_variable_the_operator_names_is_passed_and_no_other(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOME_SEARCH_KEY", "synthetic-search")
+    monkeypatch.setenv("GH_TOKEN", "synthetic-token")
+    seen: list[dict[str, str]] = []
+    WorktreeRerun(
+        repo_dir=_repo(tmp_path), worktrees_dir=tmp_path / "trees", tasks=["X1"],
+        arms=["mutated"], operators=["drop"], n=1, pass_env=["SOME_SEARCH_KEY"],
+        run_cmd=lambda cmd, cwd, env: seen.append(env),
+    )(_patch())  # fmt: skip
+    assert seen[0]["SOME_SEARCH_KEY"] == "synthetic-search"
+    assert "GH_TOKEN" not in seen[0]
 
 
 def test_a_patched_path_that_is_a_symbolic_link_is_not_written_through(tmp_path):

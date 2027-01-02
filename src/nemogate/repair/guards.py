@@ -126,17 +126,20 @@ def _is_text(node: ast.expr) -> bool:
 
 
 def _outside_prompts(path: str, source: str) -> list[bytes]:
-    """`source` with every prompt string literal cut out: what a patch must leave byte for byte.
+    """What a patch must leave byte for byte: `source` with every prompt string literal cut out,
+    then its comments, so that no comment can be added to drop a part of a prompt.
 
     A prompt module is an optional docstring and `NAME = "text"` statements, nothing else, so no
-    code sits next to the strings to use them. It is parsed as bytes, the way an import reads it,
-    so a coding comment cannot make comment text into code.
+    code sits next to the strings to use them. It is read the way an import reads it: as bytes,
+    so a coding comment cannot make comment text into code, and with a lone carriage return
+    ending a line, so nothing hides behind one.
     """
-    data = source.encode("utf-8")
     try:
+        data = source.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
         encoding = tokenize.detect_encoding(io.BytesIO(data).readline)[0]
         body = ast.parse(data).body
-    except (SyntaxError, ValueError) as exc:
+        tokens = list(tokenize.tokenize(io.BytesIO(data).readline))
+    except (SyntaxError, ValueError, tokenize.TokenError) as exc:
         raise GuardViolation(
             f"{path} is not valid Python with this patch ({exc}); add text only inside the "
             "quotes of a prompt string"
@@ -161,7 +164,14 @@ def _outside_prompts(path: str, source: str) -> list[bytes]:
         pieces.append(data[kept_from : starts[value.lineno - 1] + value.col_offset])
         kept_from = starts[value.end_lineno - 1] + value.end_col_offset
     pieces.append(data[kept_from:])
-    return pieces
+    return pieces + [token.string.encode() for token in tokens if token.type == tokenize.COMMENT]
+
+
+def check_prompt_modules(files: Mapping[str, str]) -> None:
+    """Refuse a Python file no patch could ever change, before a model is paid to try."""
+    for path, source in files.items():
+        if PurePosixPath(path.replace("\\", "/")).suffix == ".py":
+            _outside_prompts(path, source)
 
 
 def check_edits(edits: Sequence[Edit], files: Mapping[str, str]) -> None:
